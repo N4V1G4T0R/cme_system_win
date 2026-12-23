@@ -1,216 +1,243 @@
 # Production Code Review Todo
 
+Run started 2026-12-23 via `/iterate /code-review and /simplify and /implement findings`
+(max 5 iterations). Earlier runs are in Git history.
+
+Validation environment: this dev box runs Windows PowerShell 5.1 with
+LocalMachine `AllSigned`, and the agent shell is PowerShell 7. The Python suite
+therefore runs with a process-scoped `PSExecutionPolicyPreference=Bypass` and
+`PSModulePath` removed, so the 5.1 child processes it launches can run unsigned
+temporary test scripts and load their own modules. Machine policy is unchanged.
+
 ## Iteration 1
 
 ### Standards
 
-No findings.
+- [x] `system_parameters.env.example:6` — The example enables writes and uses a non-default port
+  - Axis: Standards
+  - Category: Security
+  - Severity: Medium
+  - Evidence: It sets `CODE_MODE_READ_ONLY=false`, port 8766, host 0.0.0.0 and no TLS. README:96,128-133 says the default is read-only on 9876.
+  - Risk: An admin who copies the example unintentionally enables `run_command`/`write_file` as LocalSystem.
+  - Required change: The example uses safe defaults (read-only, 9876, loopback) and lists every option in comments. The user chose safe defaults.
 
-### Spec
+- [x] `install-service.ps1:10239` — The installer skips its end-to-end test when TLS is configured
+  - Axis: Standards
+  - Category: Operability
+  - Severity: Medium
+  - Evidence: `Test-Service` returns early when TLS cert/key are set, but SKILL.md step 4 and README:81-82 require an authenticated `execute_code` smoke call.
+  - Risk: A TLS install can be committed with a broken sandbox or broken authentication.
+  - Required change: With TLS on, the smoke call runs over HTTPS to loopback and a failure rolls back. The user chose HTTPS.
 
-No findings.
+- [x] `install-service.ps1:10013` — Leftover support for the older `NT SERVICE\code-mode-server` account
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Medium
+  - Evidence: The installer accepts and restores a service that runs as `NT SERVICE\code-mode-server`; README:97-98,140-141 and gpo doc:40 describe upgrading from older builds. AGENTS.md: no legacy support.
+  - Risk: Code and docs for installs that no longer exist.
+  - Required change: The installer accepts only LocalSystem and the docs drop the upgrade notes. The user chose remove.
 
-### Verification
+- [x] `install-service.ps1:10354` — Duplicated rollback, validation, allowlist and hashing code
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Medium
+  - Evidence: The rollback in `Invoke-CurrentPayload` repeats the one in `Install-CodeModeService`; the Python version and `py_compile` checks appear twice (9478/9533); allowlist parsing appears twice (29-61/9666-9699); `Get-RuntimeManifest` reimplements `Get-Sha256Bytes`.
+  - Risk: A fix made in one copy is missed in the other.
+  - Required change: Each behavior is implemented once.
 
-- `python -m unittest test_code_mode_server -q` — passed: 140 tests, 1 skipped.
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- `tests\test-build-installer.ps1` — passed build, validation, and signature-verification gates.
-- `install-service.ps1` PowerShell parser — passed.
-- `git diff --check` — passed.
-- Iteration 1: complete-repository Standards and Spec reviews found no actionable findings.
-
-## Iteration 2
-
-### Standards
-
-- [x] `install-service.ps1:82-85` — Remove legacy installer migration support
+- [x] `install-service.ps1:9780` — Values hard-coded in function bodies; system tools found through PATH
   - Axis: Standards
   - Category: Maintainability
   - Severity: Low
-  - Evidence: `.github/AGENTS.md` says “no legacy handling” and “no legacy support.” The installer imports old product settings, stops/restores the old service, deletes its service/program folder, and retains migration-specific documentation and tests.
-  - Risk: Compatibility and cleanup code adds lifecycle behavior outside the current product and may remove an independently managed installation.
-  - Required change: Remove old-product configuration import, old-service stop/restore/delete and old-folder cleanup; remove migration-only docs and tests while preserving installation, upgrade and rollback for `code-mode-server`.
-  - Implemented: Removed legacy settings import and old-service stop/restore/delete paths; removed migration instructions and converted the migration test into current-configuration default/validation coverage. Existing current-service transaction and rollback code remains unchanged.
-  - Verified: Targeted migration-removal and current-upgrade rollback tests pass; the full server suite, installer build gates, parser and diff check pass.
+  - Evidence: Key placeholder, boolean defaults, `'python'` and `'python-runtime.zip'` are inline. `icacls.exe`, `takeown.exe` and `sc.exe` are resolved through PATH. In the uninstaller the service names, error codes, `CodeModeCleanup_` prefix and registry branch names are inline.
+  - Risk: Values drift apart, and a writable folder on PATH could supply a fake tool.
+  - Required change: These values are defined once in the parameter section, and system tools use full System32 paths.
 
-### Spec
+- [x] `install-service.ps1:10318` — Unused parameters and pass-through wrappers
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Low
+  - Evidence: `Invoke-CurrentPayload` never uses `$Architecture` or `$Payload`; `Test-InstalledPayload` never uses `$ServerBytes`; `Initialize-Access` only calls `Assert-TlsConfiguration`.
+  - Risk: Function signatures promise inputs that are ignored.
+  - Required change: Remove them; all tests still pass.
 
-No findings.
-
-### Verification
-
-- Standards review: one actionable legacy-handling finding.
-- Spec review: no findings.
-- Cycle-two local validation passed: 140 tests (1 skipped), Python compilation, installer harness, PowerShell parser, and diff check. Review agents reported execution-policy/module failures in their isolated shells; these were not reproduced with the configured local validation command.
-- `python -m unittest test_code_mode_server -q` — passed after implementation: 141 tests, 1 skipped.
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- `tests\test-build-installer.ps1` — passed build, payload-validation and signature-verification gates.
-- Signed installer rebuild — passed embedded payload validation and native ARM64 sandbox self-test; AMD64 archive/hash verified, not executed.
-- `install-service.ps1` PowerShell parser — passed.
-- `git diff --check` — passed.
-- Iteration 2: removed legacy compatibility/cleanup; no findings remain open.
-
-## Iteration 3
-
-### Standards
-
-- [x] `code_mode_server.py:1035` — Keep scoped-path ancestors pinned during file I/O
+- [x] `.gitignore:1` — Files containing secrets are not ignored
   - Axis: Standards
   - Category: Security
-  - Severity: Medium
-  - Evidence: `_open_scoped_file()` returns a descriptor after releasing the pinned directory handles, while `read_file()`/`write_file()` perform I/O afterward. The guide promises path components cannot be renamed while a file operation runs.
-  - Risk: Concurrent path renames may move the opened target outside `CODE_MODE_FILE_ROOTS` during the operation.
-  - Required change: Retain ancestor handles until the read/write completes and add a regression test for a concurrent rename during I/O.
-  - Implemented: Made `_open_scoped_file()` a context manager that keeps pinned directories open until its file object closes; scoped reads and writes now complete inside that context.
-  - Verified: A threaded regression pauses actual read/write calls and confirms the parent directory cannot be renamed until each operation finishes.
+  - Severity: Low
+  - Evidence: Only cache, dist and _cert are ignored, but README:155 says not to commit the parameters file or keys.
+  - Risk: An API key or TLS key could be committed by accident.
+  - Required change: Ignore `system_parameters.env`, `*.key` and `*.pem`.
 
-### Spec
-
-- [x] `install-service.ps1:9534` — Verify transformed sandbox modules before the idempotent fast path
-  - Axis: Spec
-  - Category: Reliability
-  - Severity: Medium
-  - Evidence: `Test-InstalledPayload` skips hashes for every `.dll` and `.pyd` in `sandbox-python`; the deployment spec requires an idempotent fast path only when the installed payload is current.
-  - Risk: A corrupted sandbox runtime can be treated as current and remain unrepaired on reinstall.
-  - Required change: Validate transformed modules against expected hashes or otherwise verify the complete installed sandbox runtime before reporting it current; add a corruption regression test.
-  - Implemented: Installer staging now writes a sidecar containing the architecture, source payload identity, and hashes for every prepared DLL/PYD. The fast path checks the identity, exact module set, each transformed file hash, and the complete installed file set before returning current.
-  - Verified: A deterministic PowerShell harness accepts the valid fixture and rejects changed DLLs, changed PYDs, missing sidecars, and malformed sidecars.
-
-### Verification
-
-- Standards review: one actionable scoped-file race finding; prior legacy-handling finding is resolved.
-- Spec review: one actionable installed-runtime fast-path finding.
-- Cycle-three validation after fixes: `python -m unittest test_code_mode_server -q` — passed, 143 tests (1 skipped); `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed; `tests\test-build-installer.ps1` — passed; signed installer rebuild and native ARM64 payload validation — passed; PowerShell parser — passed; `git diff --check` — passed.
-
-## Iteration 4
-
-### Standards
-
-No findings.
-
-### Spec
-
-- [x] `Code Mode Server.md:193` — Preserve JSON quotes in the PowerShell TLS smoke test
-  - Axis: Spec
-  - Category: Correctness
-  - Severity: Medium
-  - Evidence: The guide requires “Windows PowerShell 5.1” for local commands, but its TLS example passed JSON as a native argument whose embedded quotes PowerShell 5.1 strips.
-  - Risk: The smoke test sends malformed JSON and reports a false TLS/API failure.
-  - Required change: Pass the request body in a way that preserves valid JSON under Windows PowerShell 5.1 and verify the documented ping result.
-  - Implemented: Changed the example to pipe the JSON body to `curl.exe --data-binary '@-'`, avoiding native-argument quote handling.
-  - Verified: A PowerShell 5.1 regression test extracts the documented body, pipes it through stdin, parses the resulting JSON, and confirms the server returns the documented ping response.
-
-### Verification
-
-- Standards review: no findings.
-- Spec review: one TLS smoke-test quoting issue, now resolved.
-- `python -m unittest test_code_mode_server -q` — passed, 144 tests (1 skipped).
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- `install-service.ps1` PowerShell parser — passed.
-- `git diff --check` — passed.
-
-## Iteration 5
-
-### Standards
-
-No findings.
-
-### Spec
-
-- [x] `code_mode_server.py:957` — Reject network-backed paths in file tools
-  - Axis: Spec
-  - Category: Security
-  - Severity: Medium
-  - Evidence: The guide limits `read_file` and `list_directory` to “any local path,” but `_safe_path()` accepted UNC paths when roots were unrestricted and did not identify mapped network drives.
-  - Risk: File operations could access remote shares using the service account's rights, contrary to the local-path contract.
-  - Required change: Reject UNC and mapped network-drive paths in `read_file`, `write_file`, and `list_directory`, both with and without `CODE_MODE_FILE_ROOTS`, before filesystem access.
-  - Implemented: `_safe_path()` rejects UNC/device paths lexically and rejects mapped drives identified by `GetDriveTypeW` before applying root checks.
-  - Verified: Regression tests cover all three file APIs, both root configurations, UNC paths and mocked remote drive types; protected-path/filesystem handling is not reached. Full suite and signed installer regeneration pass.
-
-### Verification
-
-- Standards review: no findings. Its isolated default test invocation encountered PowerShell execution-policy/module-load errors; these were not reproduced by the configured local validation command.
-- `python -m unittest test_code_mode_server -q` — passed after path hardening, 145 tests (1 skipped).
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- `tests\test-build-installer.ps1` — passed; signed installer rebuild validates native ARM64 and verifies non-native AMD64 archive/hash.
-- PowerShell parser and `git diff --check` — passed.
-- Spec review: one local-path contract violation, now resolved.
-
-## Iteration 6
-
-### Standards
-
-No findings.
-
-### Spec
-
-- [x] `install-service.ps1:9827` — Reject mapped drives for TLS files before installation changes
-  - Axis: Spec
-  - Category: Reliability
-  - Severity: Medium
-  - Evidence: The guide says TLS files must be at “local drive paths” and the installer checks for an “existing local file,” but drive-letter paths were not checked for mapped-network drive type.
-  - Risk: The installer may accept a TLS file visible to the interactive installer but unavailable to the LocalSystem service, causing startup failure after installation begins.
-  - Required change: Reject TLS paths on mapped network drives before payload/service/configuration changes, and add a deterministic mapped-drive regression test.
-  - Implemented: TLS path validation now checks `DriveInfo.DriveType`; `Assert-ConfiguredTlsFiles` preflights existing settings at the start of installation, before the idempotent check or payload switch.
-  - Verified: A PowerShell harness simulates a network drive, confirms it is rejected before the TLS file existence check, accepts the local-drive path control, and asserts preflight ordering.
-
-### Verification
-
-- Standards review: no findings. Its isolated default test invocation encountered PowerShell execution-policy/module-load errors; these were not reproduced by the configured local validation command.
-- Spec review: one mapped-drive TLS path issue, now resolved.
-- `python -m unittest test_code_mode_server -q` — passed, 146 tests (1 skipped).
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- `tests\test-build-installer.ps1` — passed; signed installer rebuild validates native ARM64 and verifies non-native AMD64 archive/hash.
-- PowerShell parser and `git diff --check` — passed.
-
-## Iteration 7
-
-### Standards
-
-- [x] `install-service.ps1:9867` — Validate all installer-managed settings before changing service state
+- [x] `system_parameters.env_example:1` — Parameters example file name does not match its references
   - Axis: Standards
-  - Category: Reliability
+  - Category: Testing
   - Severity: Medium
-  - Evidence: The preflight previously checked only TLS paths; `CODE_MODE_PORT` and boolean settings were validated later by `Ensure-Parameters`, after the idempotent branch or payload switch.
-  - Risk: Invalid settings could stop a running service or leave a replaced payload unable to restart.
-  - Required change: Validate existing network, boolean, and TLS settings before either installation path; add tests confirming invalid settings are rejected before service/payload changes.
-  - Implemented: Preflight now validates the existing network settings and non-empty read-only/destructive-guard booleans before the current-payload branch or transactional switch.
-  - Verified: PowerShell harness rejects invalid port/read-only and incomplete TLS values, rejects mapped TLS drives before file checks, and confirms preflight runs before the fast path and payload switch.
+  - Evidence: The tracked file is `system_parameters.env_example`; `test_code_mode_server.py:2006,2014,2089`, `README.md:158`, `Code Mode Server.md:48` and `.gitattributes:6` all reference `system_parameters.env.example`. `python -m unittest test_code_mode_server` fails with 3 `FileNotFoundError` errors.
+  - Risk: The README link is broken, the LF rule in `.gitattributes` never applies, and three configuration-safety tests never run.
+  - Required change: One file name is used everywhere; the three tests pass.
 
 ### Spec
 
-- [x] `install-service.ps1:9851` — Do not trust parameters read under an insecure ACL
+- [x] `code_mode_server.py:708` — Configuration errors do not stop the service with a service-specific error
   - Axis: Spec
-  - Category: Security
-  - Severity: High
-  - Evidence: README requires the installer to restrict the parameters-file owner and access before reading. The prior TLS preflight parsed the existing file before ACL repair, allowing untrusted settings to be applied to the LocalSystem service.
-  - Risk: A known API key and `CODE_MODE_READ_ONLY=false` written by another account could be installed as trusted configuration.
-  - Required change: Check the existing file's owner and allow ACEs, secure its ACL before parsing, and refuse to consume settings from a file previously accessible to other identities; add regression coverage.
-  - Implemented: Preflight checks the file ACL before and after securing the configuration directory; it repairs the file ACL and aborts without reading settings if any allowed identity other than SYSTEM or Administrators was present.
-  - Verified: A PowerShell harness simulates an unauthorized Users ACE and confirms the file ACL is restricted but no content is read; the secure ACL case confirms repair precedes parsing.
+  - Category: Operability
+  - Severity: Medium
+  - Evidence: Code Mode Server.md: a configuration error "stops the service with a service-specific error". Parsing and the ACL/placeholder checks call `sys.exit()` at import time, before `StartServiceCtrlDispatcherW` registers the service.
+  - Risk: Windows records a crash instead of error 1066, and the recovery policy keeps restarting a misconfigured service.
+  - Required change: Service mode validates the configuration after registering with the service manager, so every configuration error reports 1066. A test covers this.
 
-### Verification
+- [x] `code_mode_server.py:142` — The server reports a version different from the release label
+  - Axis: Spec
+  - Category: Operability
+  - Severity: Low
+  - Evidence: `VERSION = "3.0.0"` is used in the startup log and in `serverInfo`, while the build and `-Version` use `Version 1.0.20261222 MO CP`.
+  - Risk: Operators see two unrelated versions for the same build.
+  - Required change: `VERSION` is derived from the release line, and a test asserts it.
 
-- Cycle-seven reviews: one Standards and one Spec finding, both addressed.
-- `python -m unittest test_code_mode_server -q` — passed, 146 tests (1 skipped).
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- `tests\test-build-installer.ps1` — passed; signed installer rebuild validates native ARM64 and verifies non-native AMD64 archive/hash.
-- PowerShell parser and `git diff --check` — passed.
+- [x] `build-installer.ps1:21` — Payload validation runs in PowerShell 7 when the build runs in PowerShell 7
+  - Axis: Spec
+  - Category: Testing
+  - Severity: Medium
+  - Evidence: Clients (GPO startup) run Windows PowerShell 5.1, but the builder runs `-ValidatePayload` with `pwsh.exe` when the build itself runs in pwsh.
+  - Risk: A failure that only happens in 5.1 can still be signed and shipped.
+  - Required change: Always validate with System32 `powershell.exe` without the PowerShell 7 module path. A test asserts this.
 
-## Iteration 8
+### Simplify
+
+- [x] `code_mode_server.py:1423` — Repeated path check in the file tools
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Medium
+  - Evidence: The safe-path plus self-protection block is copied three times.
+  - Risk: The security check can drift between copies.
+  - Required change: One `_tool_path(path, verb)` helper.
+
+- [x] `code_mode_server.py:949` — Repeated path expansion and duplicate network-path error
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Low
+  - Evidence: The expandvars/expanduser chain appears 3 times and the same PermissionError is raised twice.
+  - Risk: Copies drift.
+  - Required change: One `_expand_path` helper and a single raise.
+
+- [x] `code_mode_server.py:2079` — Response encoding repeated; each response serialized twice
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Medium
+  - Evidence: The json.dumps/SSE/encode sequence appears 3 times, and the size check serializes the response a second time.
+  - Risk: The size check and the sent bytes can diverge.
+  - Required change: One `_encode_response` helper whose bytes are both size-checked and sent.
+
+- [x] `code_mode_server.py:2177` — Repeated header and body sending
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Low
+  - Evidence: The send_response/headers/Content-Length/write sequence appears 4 times.
+  - Risk: Duplicated HTTP framing code.
+  - Required change: One `_send_body` helper.
+
+- [x] `code_mode_server.py:2327` — Redundant exception list plus isinstance check
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Low
+  - Evidence: JSONDecodeError and UnicodeDecodeError are already ValueError subclasses, and socket.timeout is TimeoutError.
+  - Risk: The handler is harder to read.
+  - Required change: Separate `except TimeoutError` and `except (ValueError, RecursionError)` clauses.
+
+- [x] `code_mode_server.py:2090` — Hardcoded values in function bodies
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Medium
+  - Evidence: JSON-RPC error codes, `0.05`, `1_048_576`, the `"code-mode-server"` literal and the hostname limit 253 are inline.
+  - Risk: Breaks the AGENTS rule that parameters belong in the parameter section.
+  - Required change: Named constants, and `SERVICE_NAME` reused.
+
+- [x] `code_mode_server.py:1141` — try/except/pass blocks and a repeated log prefix
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Low
+  - Evidence: Four try/except/pass blocks, and the timestamp/address log prefix written out 4 times.
+  - Risk: Boilerplate.
+  - Required change: `contextlib.suppress` and one `_log` helper.
+
+- [x] `test_code_mode_server.py:62` — Repeated PowerShell and installer-script setup in tests
+  - Axis: Standards
+  - Category: Maintainability
+  - Severity: Medium
+  - Evidence: The encoded-command subprocess setup is repeated 6 times, the installer read 9 times and function slicing 9 times.
+  - Risk: Copy-pasted test setup.
+  - Required change: Shared helpers `_run_encoded_powershell`, `_installer_script` and `_script_section`.
+
+## Iteration 1 resolution (2026-12-23)
+
+All 19 findings are closed. Validation: Python suite 151 tests, OK (1 skip —
+openssl is not on PATH, so the TLS-dependent server tests skip);
+`tests\test-build-installer.ps1` and `tests\test-deinstallation.ps1` exit 0
+under Windows PowerShell 5.1.
 
 ### Standards
 
-No findings.
+1. `system_parameters.env.example` safe defaults — done. The example ships
+   `CODE_MODE_READ_ONLY=true`, the 9876 port and loopback examples commented,
+   and documents every option.
+2. TLS smoke test — done. `Test-Service` posts over `https://` and pins the
+   configured certificate (C# `CodeModeTlsPin` interop; PS 5.1 cannot convert a
+   script block to `RemoteCertificateValidationCallback`, and .NET Framework
+   `X509Certificate` has no `Thumbprint`, so `GetCertHash()` is used). Covered
+   by `test_smoke_test_pins_configured_tls_certificate`. mTLS still skips
+   without openssl.
+3. Legacy `NT SERVICE\code-mode-server` account — removed from
+   `Assert-SupportedExistingService` and `Restore-ServiceConfiguration`; the
+   docs no longer describe the upgrade path.
+4. Duplicated code — `Test-StagedRuntime` delegates to `Test-PythonRuntime`;
+   `Get-RuntimeManifest` hashes through `Get-Sha256`; allowlist parsing is the
+   single `Resolve-SourceEntries` helper (defined before the parameter section
+   because top-level validation runs before the function section). The two
+   rollback blocks stay separate on purpose: `Install-CodeModeService` rolls
+   back payload directories and staging that `Invoke-CurrentPayload` never
+   touches, and merging them would need flag-driven branching.
+5. Hard-coded values — `$IcaclsExe`/`$TakeownExe`/`$ScExe` are full System32
+   paths; `$ApiKeyPlaceholder` and `$BooleanDefaults` live in the parameter
+   section; the uninstaller names its service, data and registry values up
+   front.
+6. Unused parameters — removed: `Invoke-CurrentPayload($ExistingService)`,
+   `Test-InstalledPayload($Directory, $Manifest, $Architecture)`; the
+   `Initialize-Access` wrapper is gone (call sites use `Assert-TlsConfiguration`
+   directly). The positional test harnesses were updated in the same change.
+7. `.gitignore` — ignores `system_parameters.env`, `*.key`, `*.pem` and
+   `_test_run*.log`.
+8. Example file name — renamed to `system_parameters.env.example`; every
+   reference agrees.
 
 ### Spec
 
-No findings.
+9. Configuration errors stop with 1066 — service mode validates after
+   registering with the service manager and reports
+   `ERROR_SERVICE_SPECIFIC_ERROR` (1066).
+10. Version label — `VERSION` is derived from the release line in `__doc__`;
+    a test asserts the `serverInfo` version.
+11. Payload validation shell — `build-installer.ps1` always validates with
+    System32 Windows PowerShell 5.1; the build test asserts the Desktop edition
+    and the absence of a PowerShell 7 module path.
 
-### Verification
+### Simplify
 
-- `python -m unittest test_code_mode_server -q` — passed, 146 tests (1 skipped).
-- `python -m py_compile code_mode_server.py test_code_mode_server.py` — passed.
-- Final `dist\install-service.ps1` Authenticode signature — valid; signer thumbprint matches `169B8F04E6AA8592E1A8B92E1A2ECF6564B8C68F`.
-- `git diff --check` — passed.
-- Installer build-gate harness, PowerShell parse, and signed offline rebuild — passed in cycle seven; no installer changes since that validation.
+12-18. Python helpers — `_tool_path`, `_expand_path`, `_encode_response`,
+    `_send_body`, `_log`, named constants (`RPC_PARSE_ERROR`,
+    `MAX_HOSTNAME_LENGTH`, `DRAIN_POLL_INTERVAL`, ...) and
+    `contextlib.suppress` are in place. The two remaining `except ...: pass`
+    blocks (command output drainer, SSE heartbeat) wrap whole loops; the
+    drainer needs its `try/finally` regardless, so they stay by choice.
+19. Test helpers — `_installer_script`, `_script_section` and
+    `_run_encoded_powershell` replace the repeated setup, and the AST harnesses
+    slice `Resolve-SourceEntries` alongside the functions they call.
+
+## Verification
+
+- `python -m unittest test_code_mode_server`: 151 tests, OK (1 skip).
+- `tests\test-build-installer.ps1`: exit 0 (Windows PowerShell 5.1).
+- `tests\test-deinstallation.ps1`: exit 0 (Windows PowerShell 5.1).
+- Open environment limits: openssl is not on PATH, so the TLS-dependent server
+  tests skip and the mTLS path cannot be exercised locally.
+

@@ -6,6 +6,10 @@ $builder = Join-Path $root 'build-installer.ps1'
 $template = Join-Path $root 'install-service.ps1'
 $runtimeDirectory = Join-Path $root 'vendor\python'
 $output = Join-Path $root 'dist\install-service.ps1'
+$uninstallerName = '_deinstallation_old_mcp_service.ps1'
+$uninstallerTemplate = Join-Path $root $uninstallerName
+$uninstallerOutput = Join-Path $root "dist\$uninstallerName"
+$uninstallerStub = "throw 'The build must not execute the uninstaller.'"
 $stub = @'
 param([switch]$ValidatePayload)
 $InstallerVersion = 'V0.1.20000101 AA BB'
@@ -27,6 +31,8 @@ AA==
 <here-string-end>
 }
 if (-not $ValidatePayload -or @(Get-ChildItem -Force).Count -ne 1) { throw 'Not a standalone payload check.' }
+if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Payload validation must run in Windows PowerShell 5.1.' }
+if ($env:PSModulePath -match '\\PowerShell\\7') { throw 'Payload validation inherited the PowerShell 7 module path.' }
 if ($InstallerVersion -cne 'V2.1.20261223 MO CP') { throw 'Stale installer version.' }
 $payloads = @(
     @{ Encoded = $ServerPayloadBase64; Hash = $ServerSha256; Expected = "current server`nVersion 2.1.20261223 MO CP" }
@@ -72,22 +78,28 @@ function Get-AuthenticodeSignature($LiteralPath) {
     if (-not [IO.File]::ReadAllText($LiteralPath).EndsWith("# mock signature`r`n")) {
         throw 'Verification did not read the signed file.'
     }
+    $signerThumbprint = if ($state.FailUninstallerVerification -and (Split-Path -Leaf $LiteralPath) -eq $uninstallerName) {
+        'different signer'
+    } else {
+        $thumbprint
+    }
     @{
         Status = 'Valid'
         SignatureType = 'Authenticode'
-        SignerCertificate = @{ Thumbprint = $state.VerifiedThumbprint }
+        SignerCertificate = @{ Thumbprint = $signerThumbprint }
     }
 }
 
-function Assert-FailedBuild([string]$ExpectedError, [string]$PreviousHash) {
+function Assert-FailedBuild([string]$ExpectedError) {
     try {
         & $builder -CertificateThumbprint $thumbprint
         throw 'Build unexpectedly succeeded.'
     } catch {
         if ($_.Exception.Message -notlike "$ExpectedError*") { throw }
     }
-    if ((Get-FileHash -LiteralPath $output).Hash -ne $PreviousHash) {
-        throw 'A failed build replaced the published installer.'
+    $currentHashes = (Get-FileHash -LiteralPath $output, $uninstallerOutput).Hash -join ','
+    if ($currentHashes -ne $publishedHashes) {
+        throw 'A failed build replaced a published script.'
     }
     if ([IO.Directory]::GetDirectories((Split-Path -Parent $output)).Length) {
         throw 'A failed build left a staging directory.'
@@ -103,25 +115,34 @@ try {
         [IO.File]::WriteAllText((Join-Path $runtimeDirectory "python-3.14.10-embed-$architecture.zip"), $architecture)
     }
     [IO.File]::WriteAllText($template, $stub)
-    $state = @{ SignCalls = 0; VerifiedThumbprint = $thumbprint }
+    [IO.File]::WriteAllText($uninstallerTemplate, $uninstallerStub)
+    $state = @{ SignCalls = 0; FailUninstallerVerification = $false }
     & $builder -CertificateThumbprint $thumbprint
-    if ($state.SignCalls -ne 1 -or -not [IO.File]::Exists($output) -or [IO.File]::ReadAllText($template) -ne $stub) {
-        throw 'Successful build did not publish exactly one signed artifact and preserve its input.'
+    if ($state.SignCalls -ne 2 -or -not [IO.File]::Exists($output) -or [IO.File]::ReadAllText($template) -ne $stub -or
+        [IO.File]::ReadAllText($uninstallerOutput) -ne "$uninstallerStub`r`n# mock signature`r`n" -or
+        [IO.File]::ReadAllText($uninstallerTemplate) -ne $uninstallerStub) {
+        throw 'Successful build did not publish both signed scripts and preserve the unsigned inputs.'
     }
-    $previousHash = (Get-FileHash -LiteralPath $output).Hash
+    $publishedHashes = (Get-FileHash -LiteralPath $output, $uninstallerOutput).Hash -join ','
 
     [IO.File]::WriteAllText($template, "$stub`nthrow 'injected payload validation failure'")
-    Assert-FailedBuild 'Installer payload validation failed' $previousHash
-    if ($state.SignCalls -ne 1) { throw 'The builder tried to sign after failed payload validation.' }
+    Assert-FailedBuild 'Installer payload validation failed'
+    if ($state.SignCalls -ne 2) { throw 'The builder tried to sign after failed payload validation.' }
 
     [IO.File]::WriteAllText($template, $stub)
-    $state.VerifiedThumbprint = 'different signer'
-    Assert-FailedBuild 'Installer signature verification failed' $previousHash
-    if ($state.SignCalls -ne 2) { throw 'The verification test did not reach signing.' }
+    [IO.File]::WriteAllText($uninstallerTemplate, 'if (')
+    Assert-FailedBuild 'Uninstaller syntax validation failed'
+    if ($state.SignCalls -ne 2) { throw 'The builder tried to sign after failed uninstaller syntax validation.' }
+
+    [IO.File]::WriteAllText($template, "$stub`n# revised source")
+    [IO.File]::WriteAllText($uninstallerTemplate, "$uninstallerStub`n# revised source")
+    $state.FailUninstallerVerification = $true
+    Assert-FailedBuild 'Uninstaller signature verification failed'
+    if ($state.SignCalls -ne 4) { throw 'The verification test did not reach both signing steps.' }
     [IO.File]::WriteAllText($server, 'unversioned server')
-    Assert-FailedBuild 'Expected one server release line' $previousHash
-    if ($state.SignCalls -ne 2) { throw 'The builder tried to sign an unversioned server.' }
-    Write-Host 'Installer build, validation gate and signature verification gate passed.'
+    Assert-FailedBuild 'Expected one server release line'
+    if ($state.SignCalls -ne 4) { throw 'The builder tried to sign an unversioned server.' }
+    Write-Host 'Release build, validation gates and signature verification gate passed.'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }

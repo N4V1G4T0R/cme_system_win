@@ -12,12 +12,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $installerName = 'install-service.ps1'
+$uninstallerName = '_deinstallation_old_mcp_service.ps1'
 $templatePath = Join-Path $PSScriptRoot $installerName
+$uninstallerTemplatePath = Join-Path $PSScriptRoot $uninstallerName
 $serverPath = Join-Path $PSScriptRoot 'code_mode_server.py'
 $runtimesPath = Join-Path $PSScriptRoot 'vendor\python'
 $outputDirectory = Join-Path $PSScriptRoot 'dist'
-$outputPath = Join-Path $outputDirectory $installerName
-$shell = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+# Clients run the installer in Windows PowerShell 5.1, so validation always does too.
+$validationShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 function Set-TemplateValue([string]$Template, [string]$Pattern, [string]$Value) {
     $sections = [regex]::Matches($Template, $Pattern, 'Multiline')
@@ -45,6 +47,27 @@ function Set-InstallerPayload(
     $hashPattern = '^' + [regex]::Escape($HashKey) + ' = ''([0-9a-f]{64})''$'
     $Template = Set-TemplateValue $Template $payloadPattern ($lines -join "`n")
     return Set-TemplateValue $Template $hashPattern $hash
+}
+
+function Set-VerifiedSignature([string]$Path, [string]$Label) {
+    $signing = @{
+        LiteralPath = $Path
+        Certificate = $certificate
+        HashAlgorithm = 'SHA256'
+    }
+    if ($TimestampServer) { $signing.TimestampServer = $TimestampServer.AbsoluteUri }
+    $signed = Set-AuthenticodeSignature @signing
+    if ($signed.Status -ne 'Valid') {
+        throw "$Label signing failed: $($signed.Status) $($signed.StatusMessage)"
+    }
+    $verified = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($verified.Status -ne 'Valid' -or $verified.SignatureType -ne 'Authenticode' -or
+        $verified.SignerCertificate.Thumbprint -ne $CertificateThumbprint) {
+        throw "$Label signature verification failed: $($verified.Status) $($verified.StatusMessage); expected signer $CertificateThumbprint."
+    }
+    if ($TimestampServer -and -not $verified.TimeStamperCertificate) {
+        throw "$Label signature is missing the requested timestamp."
+    }
 }
 
 $now = Get-Date
@@ -84,43 +107,44 @@ try {
     [IO.File]::WriteAllText($stagedPath, $installer.Replace("`n", "`r`n"), [Text.Encoding]::ASCII)
     $buildHash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash
     Push-Location -LiteralPath $stageDirectory
+    # A PowerShell 7 module path would load PowerShell 7 modules into 5.1.
+    $modulePath = $env:PSModulePath
     try {
-        & $shell -NoProfile -NonInteractive -File $stagedPath -ValidatePayload
+        Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+        # The staged installer is unsigned until validation succeeds.
+        & $validationShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $stagedPath -ValidatePayload
         if ($LASTEXITCODE -ne 0) {
             throw "Installer payload validation failed (exit code $LASTEXITCODE)."
         }
     } finally {
+        $env:PSModulePath = $modulePath
         Pop-Location
     }
     if ((Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash -ne $buildHash) {
         throw 'The staged installer changed during validation; refusing to sign it.'
     }
 
-    $signing = @{
-        LiteralPath = $stagedPath
-        Certificate = $certificate
-        HashAlgorithm = 'SHA256'
-    }
-    if ($TimestampServer) { $signing.TimestampServer = $TimestampServer.AbsoluteUri }
-    $signed = Set-AuthenticodeSignature @signing
-    if ($signed.Status -ne 'Valid') {
-        throw "Installer signing failed: $($signed.Status) $($signed.StatusMessage)"
-    }
-    $verified = Get-AuthenticodeSignature -LiteralPath $stagedPath
-    if ($verified.Status -ne 'Valid' -or $verified.SignatureType -ne 'Authenticode' -or
-        $verified.SignerCertificate.Thumbprint -ne $CertificateThumbprint) {
-        throw "Installer signature verification failed: $($verified.Status) $($verified.StatusMessage); expected signer $CertificateThumbprint."
-    }
-    if ($TimestampServer -and -not $verified.TimeStamperCertificate) {
-        throw 'Installer signature is missing the requested timestamp.'
+    $stagedUninstaller = Join-Path $stageDirectory $uninstallerName
+    [IO.File]::Copy($uninstallerTemplatePath, $stagedUninstaller)
+    $tokens = $null
+    $parseErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($stagedUninstaller, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors) {
+        throw "Uninstaller syntax validation failed: $($parseErrors -join '; ')"
     }
 
-    if ([IO.File]::Exists($outputPath)) {
-        [IO.File]::Replace($stagedPath, $outputPath, [NullString]::Value)
-    } else {
-        [IO.File]::Move($stagedPath, $outputPath)
+    Set-VerifiedSignature $stagedPath 'Installer'
+    Set-VerifiedSignature $stagedUninstaller 'Uninstaller'
+    foreach ($name in $installerName, $uninstallerName) {
+        $stagedFile = Join-Path $stageDirectory $name
+        $outputPath = Join-Path $outputDirectory $name
+        if ([IO.File]::Exists($outputPath)) {
+            [IO.File]::Replace($stagedFile, $outputPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($stagedFile, $outputPath)
+        }
+        Write-Host "Built, validated and verified signed script: $outputPath"
     }
-    Write-Host "Built, validated and verified signed installer: $outputPath"
 } finally {
     Remove-Item -LiteralPath $stageDirectory -Recurse -Force
 }

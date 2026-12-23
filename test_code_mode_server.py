@@ -46,12 +46,31 @@ def _call(name, **arguments):
     )
 
 
+def _installer_script():
+    return Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
+
+
+def _script_section(script, start, end):
+    return start + script.split(start, 1)[1].split(end, 1)[0]
+
+
+def _run_encoded_powershell(command, timeout=None, env=None):
+    # Runs in Windows PowerShell 5.1 through PATH and requires success,
+    # matching the client environment the installer targets.
+    encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
+    result = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True, text=True, timeout=timeout, env=env,
+    )
+    if result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
+    return result
+
+
 class InstallerLogAclTests(unittest.TestCase):
     def test_recovery_interop_can_query_windows_event_log_service(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
-        interop = "function Initialize-RecoveryInterop {" + script.split(
-            "function Initialize-RecoveryInterop {", 1
-        )[1].split("function Get-ServiceRecovery", 1)[0]
+        script = _installer_script()
+        interop = _script_section(script, "function Initialize-RecoveryInterop {", "function Get-ServiceRecovery")
         command = interop + r"""
 $ErrorActionPreference = 'Stop'
 Initialize-RecoveryInterop
@@ -59,19 +78,12 @@ $snapshot = [CodeModeServiceRecovery]::Read('EventLog')
 if ($null -eq $snapshot.Actions) { throw 'Service recovery actions were not returned.' }
 Write-Output 'Service recovery query succeeded.'
 """
-        encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-            capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = _run_encoded_powershell(command)
         self.assertIn("Service recovery query succeeded.", result.stdout)
 
     def test_existing_service_recovery_is_reconciled_and_rolled_back(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
-        current = "function Invoke-CurrentPayload" + script.split(
-            "function Invoke-CurrentPayload", 1
-        )[1].split("function Install-CodeModeService", 1)[0]
+        script = _installer_script()
+        current = _script_section(script, "function Invoke-CurrentPayload", "function Install-CodeModeService")
         command = r"""
 $ErrorActionPreference = 'Stop'
 $ServiceName = 'test'
@@ -86,7 +98,7 @@ function Get-DesiredBinaryPath { 'current' }
 function Test-ServiceNeedsChange($Service, $BinaryPath, $SidType) { $false }
 function Get-ParametersSnapshot { return @{ Exists=$false } }
 function Ensure-Parameters($Python) { return @{ Values=@{}; Changed=$false } }
-function Initialize-Access($Values) {}
+function Assert-TlsConfiguration($Values) {}
 function Get-Service { param($Name) return @{ Status='Running' } }
 function Stop-CodeModeService {}
 function Start-Service { param($Name) }
@@ -102,12 +114,12 @@ function Set-ServiceRecovery {
 }
 """ + current + r"""
 $existing = @{ State='Running' }
-Invoke-CurrentPayload 'AMD64' $null $existing
+Invoke-CurrentPayload $existing
 if ($script:recovery -cne 'configured') { throw 'Existing service was not reconciled.' }
 $script:recovery = 'original'
 $script:fail = $true
 try {
-    Invoke-CurrentPayload 'AMD64' $null $existing
+    Invoke-CurrentPayload $existing
     throw 'Failure was not reported.'
 } catch {
     if ($_.Exception.Message -notmatch 'injected recovery failure') { throw }
@@ -116,19 +128,12 @@ if ($script:recovery -cne 'original') { throw 'Previous recovery was not restore
 Write-Output 'Recovery reconciliation and rollback passed.'
 exit 0
 """
-        encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-            capture_output=True, text=True, timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = _run_encoded_powershell(command)
         self.assertIn("Recovery reconciliation and rollback passed.", result.stdout)
 
     def test_smoke_test_reaches_alternate_loopback_listener(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
-        smoke = "function Test-Service($Values) {" + script.split(
-            "function Test-Service($Values) {", 1
-        )[1].split("function Assert-Administrator", 1)[0]
+        script = _installer_script()
+        smoke = _script_section(script, "function Test-Service($Values) {", "function Assert-Administrator")
         listener = socket.socket()
         try:
             listener.bind(("127.0.0.2", 0))
@@ -163,13 +168,8 @@ $ServiceWaitSeconds = 5
 $SmokeTestCode = 'result = 1'
 Test-Service @{{ CODE_MODE_HOST='127.0.0.2'; CODE_MODE_PORT='{port}'; CODE_MODE_ALLOWED_SOURCES='127.0.0.1'; CODE_MODE_API_KEY='test' }}
 """
-            encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                capture_output=True, text=True, timeout=15,
-            )
+            result = _run_encoded_powershell(command, timeout=15)
             worker.join(timeout=10)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(received[0], "127.0.0.1")
             request = json.loads(received[1])
             self.assertEqual(request["method"], "tools/call")
@@ -178,10 +178,8 @@ Test-Service @{{ CODE_MODE_HOST='127.0.0.2'; CODE_MODE_PORT='{port}'; CODE_MODE_
             listener.close()
 
     def test_smoke_test_uses_bind_address_and_respects_source_policy(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
-        smoke = "function Test-Service($Values) {" + script.split(
-            "function Test-Service($Values) {", 1
-        )[1].split("function Assert-Administrator", 1)[0]
+        script = _installer_script()
+        smoke = _script_section(script, "function Test-Service($Values) {", "function Assert-Administrator")
         command = r"""
 $ErrorActionPreference = 'Stop'
 $DefaultPort = '9876'
@@ -214,21 +212,62 @@ foreach ($case in @(
 }
 [System.Net.WebRequest]::DefaultWebProxy = $script:originalProxy
 """
-        encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = _run_encoded_powershell(command)
+
+    def test_smoke_test_pins_configured_tls_certificate(self):
+        script = _installer_script()
+        smoke = _script_section(script, "function Test-Service($Values) {", "function Assert-Administrator")
+        with tempfile.TemporaryDirectory() as root:
+            pem = Path(root) / "server.crt"
+            der = bytes(range(256)) * 2
+            pem.write_text(
+                "-----BEGIN CERTIFICATE-----\n"
+                + base64.b64encode(der).decode("ascii")
+                + "\n-----END CERTIFICATE-----\n",
+                encoding="ascii",
+            )
+            command = r"""
+$ErrorActionPreference = 'Stop'
+$DefaultPort = '9876'
+$ServiceWaitSeconds = 1
+$SmokeTestCode = 'result = 1'
+$script:uris = @()
+$script:thumbprints = $null
+function Invoke-RestMethod {
+    param($Uri, $Method, $Body, $ContentType, $Headers, $TimeoutSec)
+    $script:uris += $Uri
+    $script:thumbprints = [CodeModeTlsPin]::ExpectedThumbprints
+    return @{ id = 1; result = @{ isError = $false } }
+}
+""" + smoke + r"""
+Test-Service @{ CODE_MODE_HOST='127.0.0.1'; CODE_MODE_TLS_CERT='__PEM__'; CODE_MODE_TLS_KEY='unused'; CODE_MODE_API_KEY='test' }
+if ($script:uris.Count -ne 1 -or $script:uris[0] -cne 'https://127.0.0.1:9876/code-mode-server') {
+    throw "Unexpected TLS smoke URI: $($script:uris -join ',')"
+}
+if (($script:thumbprints -join ',') -cne '__THUMBPRINT__') {
+    throw "Unexpected pinned thumbprints: $($script:thumbprints -join ',')"
+}
+if ($null -ne [System.Net.ServicePointManager]::ServerCertificateValidationCallback) {
+    throw 'The certificate validation callback was not restored.'
+}
+Test-Service @{ CODE_MODE_HOST='127.0.0.1'; CODE_MODE_TLS_CERT='__PEM__'; CODE_MODE_TLS_KEY='unused'; CODE_MODE_TLS_CLIENT_CA='unused'; CODE_MODE_API_KEY='test' }
+if ($script:uris.Count -ne 1) { throw 'The mTLS smoke test must skip the call.' }
+Test-Service @{ CODE_MODE_HOST='127.0.0.1'; CODE_MODE_API_KEY='test' }
+if ($script:uris.Count -ne 2 -or $script:uris[1] -cne 'http://127.0.0.1:9876/code-mode-server') {
+    throw "Unexpected plain smoke URI: $($script:uris -join ',')"
+}
+Write-Output 'TLS smoke pinning test passed.'
+"""
+            command = command.replace("__PEM__", str(pem).replace("'", "''")).replace(
+                "__THUMBPRINT__", hashlib.sha1(der).hexdigest().upper()
+            )
+            result = _run_encoded_powershell(command, timeout=120)
+            self.assertIn("TLS smoke pinning test passed", result.stdout)
 
     def test_existing_logs_remain_accessible_after_config_acl_update(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
-        icacls = "function Invoke-Icacls" + script.split("function Invoke-Icacls", 1)[1].split(
-            "function Set-PathOwner", 1
-        )[0]
-        initialize = "function Initialize-ConfigAccess {" + script.split(
-            "function Initialize-ConfigAccess {", 1
-        )[1].split("function Assert-LocalAbsolutePath", 1)[0]
+        script = _installer_script()
+        icacls = _script_section(script, "function Invoke-Icacls", "function Set-PathOwner")
+        initialize = _script_section(script, "function Initialize-ConfigAccess {", "function Assert-LocalAbsolutePath")
         command = r"""
 $ErrorActionPreference = 'Stop'
 $ConfigDir = $env:CODE_MODE_TEST_CONFIG_DIR
@@ -236,6 +275,7 @@ $LogDir = Join-Path $ConfigDir 'logs'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $SystemSid = '*S-1-5-18'
 $AdministratorsSid = '*' + $identity.User.Value
+$IcaclsExe = Join-Path $env:SystemRoot 'System32\icacls.exe'
 function Set-PathOwner([string]$Path) {}
 """ + icacls + initialize + r"""
 $logFile = Join-Path $LogDir 'code-mode-server.log'
@@ -286,12 +326,7 @@ try {
             (tls_dir / "server.pem").write_text("tls material", encoding="utf-8")
             environment = os.environ.copy()
             environment["CODE_MODE_TEST_CONFIG_DIR"] = directory
-            encoded = base64.b64encode(command.encode("utf-16le")).decode("ascii")
-            result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                capture_output=True, text=True, env=environment,
-            )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            result = _run_encoded_powershell(command, env=environment)
 
 
 class DenyPatternTests(unittest.TestCase):
@@ -395,6 +430,30 @@ class BooleanEnvironmentTests(unittest.TestCase):
 
 
 class IpAddressEnvironmentTests(unittest.TestCase):
+    def test_service_configuration_error_is_reported_to_the_service_manager(self):
+        statuses = []
+        def dispatch(table):
+            table[0].lpServiceProc(0, None)
+            return True
+        def set_status(handle, status):
+            statuses.append((status._obj.dwCurrentState, status._obj.dwWin32ExitCode))
+            return True
+
+        with mock.patch.dict(os.environ, {"CODE_MODE_READ_ONLY": "tru"}), \
+                mock.patch.object(m, "RUN_AS_SERVICE", True), \
+                mock.patch.object(m, "_SERVICE_DISPATCHED", False), \
+                mock.patch.object(m, "_StartServiceCtrlDispatcherW", side_effect=dispatch), \
+                mock.patch.object(m, "_RegisterServiceCtrlHandlerExW", return_value=1), \
+                mock.patch.object(m, "_SetServiceStatus", side_effect=set_status), \
+                mock.patch.object(m, "_create_server") as create_server, \
+                mock.patch.object(m.sys, "stderr", new_callable=io.StringIO) as log:
+            with self.assertRaises(SystemExit) as stopped:
+                m._bool_env("CODE_MODE_READ_ONLY", True)
+        self.assertEqual(stopped.exception.code, 1)
+        self.assertEqual(statuses[-1], (m.SERVICE_STOPPED, m.ERROR_SERVICE_SPECIFIC_ERROR))
+        self.assertIn("REFUSING TO START: CODE_MODE_READ_ONLY='tru' must be true or false.", log.getvalue())
+        create_server.assert_not_called()
+
     def test_service_registers_before_resolving_allowed_sources(self):
         events = []
         server = mock.Mock()
@@ -1001,7 +1060,13 @@ class RpcTests(unittest.TestCase):
         resp = m.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
         self.assertEqual(resp["result"]["protocolVersion"], m.PROTOCOL_VERSION)
         self.assertIn("capabilities", resp["result"])
-        self.assertIn("serverInfo", resp["result"])
+        # build-installer.ps1 stamps the installer from the same release line.
+        release = re.search(
+            r"^Version ([0-9]+\.[0-9]+\.[0-9]{8} [A-Z]+ [A-Z]+)$",
+            Path(m.__file__).read_text(encoding="utf-8"),
+            re.MULTILINE,
+        ).group(1)
+        self.assertEqual(resp["result"]["serverInfo"], {"name": m.SERVICE_NAME, "version": release})
 
     def test_tools_list_offers_only_execute_code(self):
         resp = m.handle_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -1875,7 +1940,7 @@ class StartupAndDeploymentTests(unittest.TestCase):
         self.assertEqual(m.handle_rpc(request), {"jsonrpc": "2.0", "id": 1, "result": {}})
 
     def test_installer_embeds_current_server(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="utf-8")
+        script = _installer_script()
         payload = re.search(r"\$ServerPayloadBase64 = @'\s*(.*?)\s*'@", script, re.DOTALL)
         digest = re.search(r"\$ServerSha256 = '([0-9a-f]{64})'", script)
         self.assertIsNotNone(payload)
@@ -2116,7 +2181,7 @@ class StartupAndDeploymentTests(unittest.TestCase):
         self.assertFalse(m.RUN_AS_SERVICE)
 
     def test_installer_has_no_legacy_product_migration(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
+        script = _installer_script()
         for legacy_path in (
             "$LegacyServiceName",
             "$LegacyInstallDir",
@@ -2130,7 +2195,7 @@ class StartupAndDeploymentTests(unittest.TestCase):
                 self.assertNotIn(legacy_path, script)
 
     def test_install_script_embeds_a_service_with_scoped_access(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
+        script = _installer_script()
         self.assertIn("#Requires -Version 5.1", script)
         self.assertNotIn("#Requires -RunAsAdministrator", script)
         self.assertIn("$ServiceName = 'code-mode-server'", script)
@@ -2144,9 +2209,7 @@ class StartupAndDeploymentTests(unittest.TestCase):
         self.assertIn("function Get-ConfiguredNetworkSettings", script)
         self.assertIn("$acl.SetAccessRuleProtection($true, $false)", script)
         self.assertIn("$acl.SetOwner($administratorsIdentity)", script)
-        config_access = script.split("function Initialize-ConfigAccess {", 1)[1].split(
-            "function Assert-LocalAbsolutePath", 1
-        )[0]
+        config_access = _script_section(script, "function Initialize-ConfigAccess {", "function Assert-LocalAbsolutePath")
         self.assertIn("Set-PathOwner $LogDir", config_access)
         self.assertIn(
             "Get-ChildItem -LiteralPath $LogDir -Force -File -ErrorAction Stop",
@@ -2156,7 +2219,7 @@ class StartupAndDeploymentTests(unittest.TestCase):
             "Invoke-Icacls @($logFile.FullName, '/reset', '/Q')",
             config_access,
         )
-        self.assertIn("& takeown.exe /F $Path /A | Out-Null", script)
+        self.assertIn("& $TakeownExe /F $Path /A | Out-Null", script)
         self.assertNotIn("/D Y", script)
         self.assertLess(
             config_access.index("Set-PathOwner $LogDir"),
@@ -2174,9 +2237,7 @@ class StartupAndDeploymentTests(unittest.TestCase):
             config_access.index("restricting log access"),
             config_access.index("'/reset'"),
         )
-        ensure_parameters = script.split("function Ensure-Parameters", 1)[1].split(
-            "function Invoke-Icacls", 1
-        )[0]
+        ensure_parameters = _script_section(script, "function Ensure-Parameters", "function Invoke-Icacls")
         self.assertLess(
             ensure_parameters.index("Initialize-ConfigAccess"),
             ensure_parameters.index("$values = Read-Parameters $ParametersFile"),
@@ -2259,7 +2320,8 @@ $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
 if ($parseErrors.Count) { throw "Installer parse failed: $($parseErrors -join '; ')" }
 foreach ($name in 'Read-Parameters', 'Get-ConfiguredNetworkSettings', 'Assert-BooleanSetting',
     'Assert-LocalAbsolutePath', 'Assert-TlsFile', 'Assert-TlsConfiguration',
-    'Test-ParametersFileAcl', 'Assert-ExistingConfiguration') {
+    'Test-ParametersFileAcl', 'Assert-ExistingConfiguration',
+    'Resolve-SourceEntries') {
     $functionNode = $sourceAst.FindAll({
         param($candidate)
         $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -2439,7 +2501,7 @@ $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
     $installerPath, [ref]$tokens, [ref]$parseErrors
 )
 if ($parseErrors.Count) { throw "Installer parse failed: $($parseErrors -join '; ')" }
-$functionNames = @('Read-Parameters', 'Get-ConfiguredNetworkSettings', 'Assert-BooleanSetting', 'Ensure-Parameters')
+$functionNames = @('Read-Parameters', 'Get-ConfiguredNetworkSettings', 'Assert-BooleanSetting', 'Ensure-Parameters', 'Resolve-SourceEntries')
 foreach ($node in $sourceAst.FindAll({
     param($candidate)
     $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst]
@@ -2529,7 +2591,7 @@ $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
     $installerPath, [ref]$tokens, [ref]$parseErrors
 )
 if ($parseErrors.Count) { throw "Installer parse failed: $($parseErrors -join '; ')" }
-$functionNames = @('Read-Parameters', 'Get-ConfiguredNetworkSettings', 'Assert-BooleanSetting', 'Ensure-Parameters')
+$functionNames = @('Read-Parameters', 'Get-ConfiguredNetworkSettings', 'Assert-BooleanSetting', 'Ensure-Parameters', 'Resolve-SourceEntries')
 foreach ($node in $sourceAst.FindAll({
     param($candidate)
     $candidate -is [System.Management.Automation.Language.FunctionDefinitionAst]
@@ -2663,7 +2725,8 @@ $sourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
 if ($parseErrors.Count) { throw "Installer parse failed: $($parseErrors -join '; ')" }
 $functionNames = @(
     'Read-Parameters', 'Get-ConfiguredNetworkSettings', 'Assert-BooleanSetting',
-    'Ensure-Parameters'
+    'Ensure-Parameters',
+    'Resolve-SourceEntries'
 )
 foreach ($node in $sourceAst.FindAll({
     param($candidate)
@@ -2682,6 +2745,8 @@ $ConfigDir = $testRoot
 $LogDir = Join-Path $testRoot 'logs'
 $ParametersFile = Join-Path $testRoot 'system_parameters.env'
 $ApiKeyBytes = 32
+$ApiKeyPlaceholder = 'PASTE-YOUR-GENERATED-KEY-HERE'
+$BooleanDefaults = [ordered]@{ CODE_MODE_READ_ONLY = 'true'; CODE_MODE_ALLOW_ALL = 'false' }
 $DefaultHost = '127.0.0.1'
 $DefaultPort = '9876'
 $NetworkSettingsFromFile = $true
@@ -2721,7 +2786,7 @@ Write-Output 'Read-only default and opt-in tests passed.'
             self.assertIn("Read-only default and opt-in tests passed", result.stdout)
 
     def test_installer_acl_policy_is_scoped(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
+        script = _installer_script()
         self.assertIn("$ConfigDir, '/inheritance:r', '/grant:r'", script)
         self.assertIn("$ConfigDir, '/setowner', $AdministratorsSid", script)
         self.assertNotIn("$serviceModifyGrant", script)
@@ -2819,7 +2884,7 @@ Write-Output 'Parameters ACL SID normalization test passed.'
             self.assertEqual([path.name for path in Path(root).iterdir()], ["install-service.ps1"])
 
     def test_installer_stages_validates_and_rolls_back_payload_updates(self):
-        script = Path(__file__).with_name("install-service.ps1").read_text(encoding="ascii")
+        script = _installer_script()
         self.assertIn("Test-StagedRuntime", script)
         install = script.split("function Install-CodeModeService", 1)[1]
         self.assertLess(install.index("Test-StagedRuntime"), install.index("Initialize-SandboxRuntime"))
@@ -2827,7 +2892,7 @@ Write-Output 'Parameters ACL SID normalization test passed.'
         self.assertLess(install.index("New-SandboxRuntimeManifest"), install.index("$switchAttempted = $true"))
         self.assertIn("--prepare-sandbox-runtime", script)
         self.assertIn('"$SandboxRuntimeDir\\$($_.Name)"', script)
-        smoke_test = script.split("function Test-Service", 1)[1].split("function Assert-Administrator", 1)[0]
+        smoke_test = _script_section(script, "function Test-Service", "function Assert-Administrator")
         self.assertIn("name = 'execute_code'", smoke_test)
         self.assertIn("$response.result.isError -ne $false", smoke_test)
         self.assertIn("$ServiceName.stage.$([guid]::NewGuid().ToString('N'))", script)
@@ -2889,24 +2954,24 @@ $manifest = @(
     }
 )
 New-SandboxRuntimeManifest $root $manifest 'AMD64'
-if (-not (Test-InstalledPayload $root $serverBytes $manifest 'AMD64')) { throw 'Valid payload was rejected.' }
+if (-not (Test-InstalledPayload $root $manifest 'AMD64')) { throw 'Valid payload was rejected.' }
 
 $dll = Join-Path (Join-Path $root $SandboxRuntimeDir) 'python314.dll'
 [IO.File]::AppendAllText($dll, 'tampered')
-if (Test-InstalledPayload $root $serverBytes $manifest 'AMD64') { throw 'Corrupt sandbox DLL was accepted.' }
+if (Test-InstalledPayload $root $manifest 'AMD64') { throw 'Corrupt sandbox DLL was accepted.' }
 [IO.File]::WriteAllText($dll, 'prepared-python314.dll')
 
 $pyd = Join-Path (Join-Path $root $SandboxRuntimeDir) '_test.pyd'
 [IO.File]::AppendAllText($pyd, 'tampered')
-if (Test-InstalledPayload $root $serverBytes $manifest 'AMD64') { throw 'Corrupt sandbox PYD was accepted.' }
+if (Test-InstalledPayload $root $manifest 'AMD64') { throw 'Corrupt sandbox PYD was accepted.' }
 [IO.File]::WriteAllText($pyd, 'prepared-_test.pyd')
 New-SandboxRuntimeManifest $root $manifest 'AMD64'
 
 $sidecar = Join-Path $root $SandboxRuntimeManifestFile
 Remove-Item -LiteralPath $sidecar
-if (Test-InstalledPayload $root $serverBytes $manifest 'AMD64') { throw 'Missing sandbox manifest was accepted.' }
+if (Test-InstalledPayload $root $manifest 'AMD64') { throw 'Missing sandbox manifest was accepted.' }
 [IO.File]::WriteAllText($sidecar, '{')
-if (Test-InstalledPayload $root $serverBytes $manifest 'AMD64') { throw 'Malformed sandbox manifest was accepted.' }
+if (Test-InstalledPayload $root $manifest 'AMD64') { throw 'Malformed sandbox manifest was accepted.' }
 Write-Output 'Sandbox runtime integrity fast-path tests passed.'
 """
         with tempfile.TemporaryDirectory() as root:
@@ -3036,6 +3101,7 @@ $functionNames = @(
     'Get-ConfiguredNetworkSettings',
     'Assert-BooleanSetting',
     'Ensure-Parameters',
+    'Resolve-SourceEntries',
     'Assert-SupportedExistingService',
     'Invoke-CurrentPayload'
 )
@@ -3059,13 +3125,15 @@ $DefaultHost = '127.0.0.1'
 $DefaultPort = '9876'
 $NetworkSettingsFromFile = $true
 $ApiKeyBytes = 32
+$ApiKeyPlaceholder = 'PASTE-YOUR-GENERATED-KEY-HERE'
+$BooleanDefaults = [ordered]@{ CODE_MODE_READ_ONLY = 'true'; CODE_MODE_ALLOW_ALL = 'false' }
 $originalBytes = [Text.Encoding]::UTF8.GetBytes("CODE_MODE_API_KEY=original-key`r`n# preserve this comment`r`n")
 [IO.File]::WriteAllBytes($ParametersFile, $originalBytes)
 
 function Initialize-ConfigAccess {}
 function Set-PathOwner([string]$Path) {}
 function Set-ParametersFileAccess {}
-function Initialize-Access($Values) {}
+function Assert-TlsConfiguration($Values) {}
 function Get-ServiceSidType { return 'UNRESTRICTED' }
 function Get-DesiredBinaryPath { return 'current-binary-path' }
 function Test-ServiceNeedsChange($Service, [string]$BinaryPath, [string]$SidType) { return $false }
@@ -3091,7 +3159,7 @@ $existingService = [pscustomobject]@{
 }
 $failedAsExpected = $false
 try {
-    Invoke-CurrentPayload 'AMD64' $null $existingService
+    Invoke-CurrentPayload $existingService
 } catch {
     if ($_.Exception.Message -notmatch 'Injected post-write failure') { throw }
     $failedAsExpected = $true

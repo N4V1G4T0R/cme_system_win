@@ -45,6 +45,48 @@ function Remove-CleanupPath {
 	}
 }
 
+function Invoke-Reg([string[]]$Arguments) {
+	# Windows PowerShell 5.1 turns redirected native stderr into a terminating error under 'Stop'.
+	$ErrorActionPreference = 'Continue'
+	$output = & reg.exe @Arguments 2>&1
+	$lines = foreach ($line in $output) {
+		$text = if ($line -is [Management.Automation.ErrorRecord]) { [string]$line.TargetObject } else { [string]$line }
+		if ($text.Trim()) { $text.Trim() }
+	}
+	[pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $lines -join ' ' }
+}
+
+# Temporarily loaded hives are only touched through reg.exe so this process never holds a handle that blocks unloading.
+function Remove-HiveSandboxKeys([string]$Name) {
+	foreach ($branch in @('Mappings', 'Storage')) {
+		$key = "HKU\$Name\$AppContainerRegistryPath\$branch\$sandboxSid"
+		if ((Invoke-Reg @('query', $key)).ExitCode -ne 0) { continue }
+		if ($PSCmdlet.ShouldProcess("Registry::HKEY_USERS\$Name\$AppContainerRegistryPath\$branch\$sandboxSid", 'Permanently remove')) {
+			$deleted = Invoke-Reg @('delete', $key, '/f')
+			if ($deleted.ExitCode -ne 0) { $CleanupErrors.Add("${key}: $($deleted.Output)") }
+		}
+	}
+}
+
+function Get-MountedHiveFile([string]$Name) {
+	$hiveList = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\hivelist' -ErrorAction SilentlyContinue
+	$devicePath = [string]$hiveList."\REGISTRY\USER\$Name"
+	# hivelist stores NT device paths (\Device\HarddiskVolumeN\...); compare them without the volume prefix.
+	if ($devicePath -match '^\\Device\\[^\\]+(\\.+)$') { $Matches[1] }
+}
+
+function Dismount-CleanupHive([string]$Name) {
+	$result = $null
+	for ($attempt = 1; $attempt -le 5; $attempt++) {
+		[GC]::Collect()
+		[GC]::WaitForPendingFinalizers()
+		$result = Invoke-Reg @('unload', "HKU\$Name")
+		if ($result.ExitCode -eq 0) { return }
+		Start-Sleep -Seconds 1
+	}
+	$CleanupErrors.Add("Cannot unload ${Name}: $($result.Output) Another process still has it open; close other PowerShell windows that ran this cleanup (or restart Windows) and rerun.")
+}
+
 $InstallDirectories = @(
 	foreach ($root in $ProgramRoots) {
 		foreach ($name in $ServiceNames) {
@@ -158,6 +200,19 @@ namespace CodeModeCleanup {
 		Remove-CleanupPath (Join-Path $profilePath "AppData\Local\Packages\$SandboxName")
 	}
 
+	$staleHiveFiles = [Collections.Generic.List[string]]::new()
+	foreach ($staleHive in Get-ChildItem -LiteralPath 'Registry::HKEY_USERS') {
+		if ($staleHive.PSChildName -match '^CodeModeCleanup_[0-9a-f]{32}$' -and
+			$PSCmdlet.ShouldProcess($staleHive.PSChildName, 'Unload hive left by an earlier cleanup run')) {
+			$staleFile = Get-MountedHiveFile $staleHive.PSChildName
+			Remove-HiveSandboxKeys $staleHive.PSChildName
+			Dismount-CleanupHive $staleHive.PSChildName
+			if ($staleFile -and (Test-Path -LiteralPath "Registry::HKEY_USERS\$($staleHive.PSChildName)")) {
+				$staleHiveFiles.Add($staleFile)
+			}
+		}
+	}
+
 	$profileList = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
 	foreach ($entry in Get-ChildItem -LiteralPath $profileList) {
 		$profilePath = [Environment]::ExpandEnvironmentVariables([string]$entry.GetValue('ProfileImagePath'))
@@ -179,22 +234,23 @@ namespace CodeModeCleanup {
 					continue
 				}
 				$hiveName = "CodeModeCleanup_$([guid]::NewGuid().ToString('N'))"
-				$output = & reg.exe load "HKU\$hiveName" $hiveFile 2>&1
-				if ($LASTEXITCODE -ne 0) { throw "Cannot load hive: $($output -join ' ')" }
+				$loaded = Invoke-Reg @('load', "HKU\$hiveName", $hiveFile)
+				if ($loaded.ExitCode -ne 0) {
+					# This file is still mounted under a stale name whose keys were cleaned above; its unload failure is already reported.
+					if (($hiveFile -replace '^[A-Za-z]:', '') -in $staleHiveFiles) { continue }
+					throw "Cannot load hive: $($loaded.Output)"
+				}
 				$loadedHere = $true
-			}
-			foreach ($branch in @('Mappings', 'Storage')) {
-				Remove-CleanupPath "Registry::HKEY_USERS\$hiveName\$AppContainerRegistryPath\$branch\$sandboxSid"
+				Remove-HiveSandboxKeys $hiveName
+			} else {
+				foreach ($branch in @('Mappings', 'Storage')) {
+					Remove-CleanupPath "Registry::HKEY_USERS\$hiveName\$AppContainerRegistryPath\$branch\$sandboxSid"
+				}
 			}
 		} catch {
 			$CleanupErrors.Add("Sandbox registration for ${profilePath}: $($_.Exception.Message)")
 		} finally {
-			if ($loadedHere) {
-				$output = & reg.exe unload "HKU\$hiveName" 2>&1
-				if ($LASTEXITCODE -ne 0) {
-					$CleanupErrors.Add("Cannot unload ${hiveName}: $($output -join ' ')")
-				}
-			}
+			if ($loadedHere) { Dismount-CleanupHive $hiveName }
 		}
 	}
 	$serviceProfiles = @($ServiceNames | ForEach-Object { Join-Path $env:SystemRoot "ServiceProfiles\$_" })

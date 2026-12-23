@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) '_deinstallation_old_mcp_service') -Raw
+$source = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) '_deinstallation_old_mcp_service.ps1') -Raw
 $tokens = $null
 $parseErrors = $null
 $syntax = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$parseErrors)
@@ -42,6 +42,10 @@ $script:unrelated = Join-Path $env:ProgramFiles 'unrelated-mcp'
 $script:installed = $true
 $script:failRemoval = $false
 $script:testHives = $false
+$script:staleHive = $false
+$script:staleLocked = $false
+$script:unrelatedLoadFails = $false
+$script:unloadFailures = 0
 
 function Get-Service {
     param($Name, $ErrorAction)
@@ -72,6 +76,13 @@ function Get-CimInstance {
 function Remove-CimInstance { param($InputObject) $script:actions.Add("profile:$($InputObject.LocalPath)") }
 function Get-ChildItem {
     param($LiteralPath, [switch]$Directory, [switch]$Force)
+    if ($LiteralPath -eq 'Registry::HKEY_USERS') {
+        if ($script:staleHive) {
+            [pscustomobject]@{ PSChildName = 'CodeModeCleanup_' + ('b' * 32) }
+            [pscustomobject]@{ PSChildName = 'CodeModeCleanup_not-ours' }
+        }
+        return
+    }
     if ($LiteralPath -like 'HKLM:*') {
         if ($script:testHives) {
             foreach ($account in @('S-1-5-21-1001', 'S-1-5-21-1002', 'S-1-5-18')) {
@@ -92,6 +103,7 @@ function Test-Path {
     param($LiteralPath)
     $script:checkedPaths.Add($LiteralPath)
     if ($LiteralPath -like 'Registry::*') {
+        if ($LiteralPath -like 'Registry::HKEY_USERS\CodeModeCleanup_*') { return $script:staleLocked }
         return $script:testHives -and (
             $LiteralPath -eq 'Registry::HKEY_USERS\S-1-5-21-1001_Classes' -or
             $LiteralPath -like '*\AppContainer\*\S-1-15-2-12345'
@@ -131,12 +143,41 @@ function Remove-NetFirewallRule {
     [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject)
     process { $script:actions.Add("firewall:$($InputObject.Name)") }
 }
+function Write-RegFailure([string]$Message) {
+    # Mirrors reg.exe stderr: the message line plus a blank line, which must not abort the cleanup.
+    Write-Error -Exception ([Management.Automation.RemoteException]::new($Message)) -TargetObject $Message
+    Write-Error -Exception ([Management.Automation.RemoteException]::new('')) -TargetObject ''
+    $global:LASTEXITCODE = 1
+}
 function reg.exe {
     param($Operation, $Hive, $Path)
-    if (-not $script:testHives) { throw 'Unexpected registry command.' }
+    if (-not $script:testHives -and -not $script:staleHive) { throw 'Unexpected registry command.' }
+    if ($Operation -eq 'query') { $global:LASTEXITCODE = 0; return }
     $script:actions.Add("registry:${Operation}:$Hive")
+    $stale = $Hive -like 'HKU\CodeModeCleanup_bbbb*'
+    if ($Operation -eq 'unload' -and ($script:unloadFailures -gt 0 -or ($stale -and $script:staleLocked))) {
+        if (-not $stale) { $script:unloadFailures-- }
+        Write-RegFailure 'ERROR: Access is denied.'
+        return
+    }
+    if ($Operation -eq 'load' -and (($script:staleLocked -and $Path -like '*S-1-5-21-1002*') -or
+            ($script:unrelatedLoadFails -and $Path -like '*S-1-5-18*'))) {
+        Write-RegFailure 'ERROR: The process cannot access the file because it is being used by another process.'
+        return
+    }
     $global:LASTEXITCODE = 0
 }
+function Get-ItemProperty {
+    param($LiteralPath, $ErrorAction)
+    if ($LiteralPath -ne 'HKLM:\SYSTEM\CurrentControlSet\Control\hivelist') { throw "Unexpected property read: $LiteralPath" }
+    $hives = @{}
+    if ($script:staleHive) {
+        $hives['\REGISTRY\USER\CodeModeCleanup_' + ('b' * 32)] =
+            '\Device\HarddiskVolume3\Users\S-1-5-21-1002\AppData\Local\Microsoft\Windows\UsrClass.dat'
+    }
+    [pscustomobject]$hives
+}
+function Start-Sleep { param($Seconds) }
 
 & $cleanup -WhatIf
 if ($script:actions.Count -or [CodeModeCleanup.AppContainer]::Deletes) { throw 'WhatIf made changes.' }
@@ -174,6 +215,13 @@ foreach ($loadedHive in $loadedHives) {
     if ($loadedHive.Replace('registry:load:', 'registry:unload:') -notin $unloadedHives) {
         throw 'An offline hive was left loaded.'
     }
+    $mounted = $loadedHive.Replace('registry:load:', '')
+    if ("registry:delete:$mounted\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\S-1-15-2-12345" -notin $script:actions) {
+        throw 'Sandbox keys in an offline hive were not removed through reg.exe.'
+    }
+}
+if (@($script:actions | Where-Object { $_ -like 'path:Registry::HKEY_USERS\CodeModeCleanup_*' }).Count) {
+    throw 'An offline hive was opened through the registry provider, which can block unloading.'
 }
 
 $script:failRemoval = $true
@@ -188,6 +236,69 @@ if (@($script:actions | Where-Object { $_ -like 'registry:unload:*' }).Count -ne
     throw 'Offline hives were not unloaded after a cleanup failure.'
 }
 $script:failRemoval = $false
+
+$script:actions.Clear()
+$script:unloadFailures = 2
+& $cleanup -Confirm:$false
+$unloads = @($script:actions | Where-Object { $_ -like 'registry:unload:*' })
+if ($unloads.Count -ne 4 -or @($unloads | Sort-Object -Unique).Count -ne 2) {
+    throw 'A transiently locked hive was not retried until it unloaded.'
+}
+
+$script:actions.Clear()
+$script:unloadFailures = 100
+try {
+    & $cleanup -Confirm:$false
+    throw 'A permanent unload failure was not reported.'
+} catch {
+    if ($_.Exception.Message -notlike 'Cleanup incomplete.*Cannot unload CodeModeCleanup_*Access is denied.*' -or
+        $_.Exception.Message -like '*RemoteException*') { throw }
+}
+if (@($script:actions | Where-Object { $_ -like 'registry:load:*' }).Count -ne 2 -or
+    "profile:$env:SystemRoot\ServiceProfiles\mcp-system" -notin $script:actions) {
+    throw 'An unload failure aborted the remaining cleanup.'
+}
+$script:unloadFailures = 0
+
+$script:testHives = $false
+$script:staleHive = $true
+$script:actions.Clear()
+& $cleanup -Confirm:$false
+$staleName = 'HKU\CodeModeCleanup_' + ('b' * 32)
+if ("registry:unload:$staleName" -notin $script:actions -or
+    "registry:delete:$staleName\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage\S-1-15-2-12345" -notin $script:actions -or
+    @($script:actions | Where-Object { $_ -like 'registry:*' -and $_ -notlike "*$staleName*" }).Count) {
+    throw 'A hive left by an earlier run was not cleaned and unloaded, or an unrelated hive was touched.'
+}
+
+$script:testHives = $true
+$script:staleLocked = $true
+$script:actions.Clear()
+try {
+    & $cleanup -Confirm:$false
+    throw 'A stale hive that is still open elsewhere was not reported.'
+} catch {
+    $message = $_.Exception.Message
+    if ($message -notlike '*Cannot unload CodeModeCleanup_bbbb*close other PowerShell windows*' -or
+        $message -like '*Cannot load hive*' -or $message -like '*RemoteException*') { throw }
+}
+if ("registry:delete:$staleName\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings\S-1-15-2-12345" -notin $script:actions) {
+    throw 'Sandbox keys in a locked stale hive were not removed.'
+}
+
+$script:unrelatedLoadFails = $true
+$script:actions.Clear()
+try {
+    & $cleanup -Confirm:$false
+    throw 'An unrelated hive load failure was not reported.'
+} catch {
+    $message = $_.Exception.Message
+    if ($message -notlike '*Sandbox registration for C:\Users\S-1-5-18: Cannot load hive*' -or
+        $message -like '*Sandbox registration for C:\Users\S-1-5-21-1002*') { throw }
+}
+$script:unrelatedLoadFails = $false
+$script:staleLocked = $false
+$script:staleHive = $false
 $script:testHives = $false
 $script:installed = $false
 $script:actions.Clear()

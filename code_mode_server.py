@@ -139,7 +139,15 @@ COMMAND_SCRIPT_PREFIX = "code-mode-command-"
 ENDPOINT = "/code-mode-server"
 EXECUTE_CODE_TOOL = "execute_code"
 PROTOCOL_VERSION = "2025-06-18"
-VERSION = "3.0.0"
+RPC_PARSE_ERROR = -32700
+RPC_INVALID_REQUEST = -32600
+RPC_METHOD_NOT_FOUND = -32601
+RPC_INVALID_PARAMS = -32602
+RPC_SERVER_ERROR = -32000
+MAX_HOSTNAME_LENGTH = 253
+HOSTNAME_LABEL_PATTERN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+VERSION = re.search(r"^Version (.+)$", __doc__, re.MULTILINE).group(1)
+BYTES_PER_MB = 1_048_576
 MAX_OUTPUT_LIMIT = 1_048_576
 MAX_CONCURRENT_COMMANDS_LIMIT = 256
 MAX_HTTP_CONNECTIONS_LIMIT = 1024
@@ -168,6 +176,7 @@ SANDBOX_BOOTSTRAP = "import json,sys;exec(json.loads(sys.stdin.buffer.readline()
 HTTP_SOCKET_TIMEOUT = 60
 SSE_HEARTBEAT_SECONDS = 15
 DRAIN_CHUNK_SIZE = 65536
+DRAIN_POLL_INTERVAL = 0.05
 KILL_GRACE_SECONDS = 5
 CPU_SAMPLE_SECONDS = 0.5
 TCP_TABLE_ATTEMPTS = 3
@@ -648,13 +657,13 @@ def _require_private_file(path, name):
         sids = _file_access_sids(path)
         allowed = {*PRIVATE_FILE_SIDS, _current_user_sid()}
     except OSError as e:
-        sys.exit(f"REFUSING TO START: cannot read the access control list of {name} {path}: {e}")
+        _refuse(f"REFUSING TO START: cannot read the access control list of {name} {path}: {e}")
     if sids is None:
-        sys.exit(f"REFUSING TO START: {name} {path} grants everyone access (NULL DACL); "
+        _refuse(f"REFUSING TO START: {name} {path} grants everyone access (NULL DACL); "
                  "restrict it to SYSTEM and Administrators.")
     extra = sorted(sids - allowed)
     if extra:
-        sys.exit(
+        _refuse(
             f"REFUSING TO START: {name} {path} must be accessible only to SYSTEM, Administrators "
             f"and the service account; also accessible to: {', '.join(extra)}."
         )
@@ -690,7 +699,7 @@ def _load_parameters_file(path):
     try:
         text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as e:
-        sys.exit(f"REFUSING TO START: cannot read parameters file {path}: {e}")
+        _refuse(f"REFUSING TO START: cannot read parameters file {path}: {e}")
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith(("#", ";")):
@@ -698,11 +707,90 @@ def _load_parameters_file(path):
         name, separator, value = line.partition("=")
         name = name.strip()
         if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            sys.exit(f"REFUSING TO START: {path}:{number}: expected NAME=VALUE.")
+            _refuse(f"REFUSING TO START: {path}:{number}: expected NAME=VALUE.")
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         os.environ[name] = value
+
+
+def _run_service(startup_error=None):
+    """Run under the Windows Service Control Manager until stopped. A
+    startup_error is reported as a failed start (ERROR_SERVICE_SPECIFIC_ERROR)."""
+    global _SERVICE_DISPATCHED
+    status = _SERVICE_STATUS(dwServiceType=SERVICE_WIN32_OWN_PROCESS)
+    state = {"handle": None, "server": None}
+
+    def report(current_state, accepted=0, wait_hint=0, failed=False):
+        status.dwCurrentState = current_state
+        status.dwControlsAccepted = accepted
+        status.dwWaitHint = wait_hint
+        status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR if failed else 0
+        status.dwServiceSpecificExitCode = 1 if failed else 0
+        status.dwCheckPoint = 0 if current_state in (SERVICE_RUNNING, SERVICE_STOPPED) else status.dwCheckPoint + 1
+        _SetServiceStatus(state["handle"], ctypes.byref(status))
+
+    def handler(control, event_type, event_data, context):
+        if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
+            report(SERVICE_STOP_PENDING, wait_hint=SERVICE_STOP_WAIT_MS)
+            threading.Thread(target=state["server"].shutdown, daemon=True).start()
+            return 0
+        if control == SERVICE_CONTROL_INTERROGATE:
+            return 0
+        return ERROR_CALL_NOT_IMPLEMENTED
+
+    def service_main(argc, argv):
+        global ALLOWED_SOURCES
+        state["handle"] = _RegisterServiceCtrlHandlerExW(SERVICE_NAME, handler_callback, None)
+        if not state["handle"]:
+            print(f"cannot register the service control handler: {_win_error()}", file=sys.stderr)
+            return
+        report(SERVICE_START_PENDING, wait_hint=SERVICE_START_WAIT_MS)
+        failed = False
+        try:
+            if startup_error is not None:
+                sys.exit(startup_error)
+            ALLOWED_SOURCES = _ip_addresses_env(
+                "CODE_MODE_ALLOWED_SOURCES", timeout=SERVICE_DNS_TIMEOUT_SECONDS
+            )
+            state["server"] = _create_server()
+            report(SERVICE_RUNNING, accepted=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
+            state["server"].serve_forever()
+            print("service stopped", file=sys.stderr)
+        except SystemExit as e:
+            print(e.code, file=sys.stderr)
+            failed = True
+        except BaseException:
+            import traceback
+            traceback.print_exc()
+            failed = True
+        finally:
+            if state["server"] is not None:
+                state["server"].server_close()
+            report(SERVICE_STOPPED, failed=failed)
+
+    handler_callback = _SERVICE_HANDLER_FUNCTION(handler)
+    main_callback = _SERVICE_MAIN_FUNCTION(service_main)
+    table = (_SERVICE_TABLE_ENTRYW * 2)(_SERVICE_TABLE_ENTRYW(SERVICE_NAME, main_callback))
+    _SERVICE_DISPATCHED = True
+    if not _StartServiceCtrlDispatcherW(table):
+        error = ctypes.get_last_error()
+        if error == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT:
+            sys.exit(f"REFUSING TO START: {SERVICE_ARGUMENT} is only valid when started by the "
+                     "Windows Service Control Manager; use install-service.ps1.")
+        sys.exit(f"cannot start the service dispatcher: {_win_error(code=error)}")
+
+
+_SERVICE_DISPATCHED = False
+
+
+def _refuse(message):
+    """Stop startup with `message`. Before the service is dispatched, the
+    failure is first reported to the Service Control Manager."""
+    if RUN_AS_SERVICE and not _SERVICE_DISPATCHED:
+        _run_service(message)
+        sys.exit(1)
+    sys.exit(message)
 
 
 RUN_AS_SERVICE = __name__ == "__main__" and sys.argv[1:] == [SERVICE_ARGUMENT]
@@ -721,9 +809,9 @@ def _positive_int_env(name, default, maximum=None):
     except ValueError:
         value = 0
     if value < 1:
-        sys.exit(f"REFUSING TO START: {name}={raw!r} must be a positive integer.")
+        _refuse(f"REFUSING TO START: {name}={raw!r} must be a positive integer.")
     if maximum is not None and value > maximum:
-        sys.exit(
+        _refuse(
             f"REFUSING TO START: {name}={value} must be between 1 and {maximum}."
         )
     return value
@@ -732,7 +820,7 @@ def _positive_int_env(name, default, maximum=None):
 def _bool_env(name, default):
     raw = os.environ.get(name, str(default)).strip().lower()
     if raw not in ("true", "false"):
-        sys.exit(f"REFUSING TO START: {name}={raw!r} must be true or false.")
+        _refuse(f"REFUSING TO START: {name}={raw!r} must be true or false.")
     return raw == "true"
 
 
@@ -748,11 +836,10 @@ def _ip_addresses_env(name, timeout=None):
             addresses.add(ipaddress.ip_address(entry))
         except ValueError:
             labels = entry.removesuffix(".").split(".")
-            if len(entry) > 253 or not all(
-                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
-                for label in labels
+            if len(entry) > MAX_HOSTNAME_LENGTH or not all(
+                re.fullmatch(HOSTNAME_LABEL_PATTERN, label) for label in labels
             ):
-                sys.exit(
+                _refuse(
                     f"REFUSING TO START: {name}={entry!r} must contain exact IPv4 or IPv6 addresses or hostnames."
                 )
             hostnames.append(entry)
@@ -820,7 +907,7 @@ SERVER_SELF_PROTECTED_DIRECTORIES = (INSTALL_DIR.resolve(), CONFIG_DIR.resolve()
 API_KEY = os.environ.get("CODE_MODE_API_KEY", "").strip()
 # A non-empty API key is required for startup.
 if API_KEY == EXAMPLE_API_KEY:
-    sys.exit("REFUSING TO START: CODE_MODE_API_KEY is still the example placeholder.")
+    _refuse("REFUSING TO START: CODE_MODE_API_KEY is still the example placeholder.")
 
 # Optional TLS. HTTPS is served when both CODE_MODE_TLS_CERT and CODE_MODE_TLS_KEY are set;
 # CODE_MODE_TLS_CLIENT_CA additionally requires a client certificate (mTLS). TLS is
@@ -838,10 +925,10 @@ def _build_tls_context(cert, key, client_ca):
     """Return a server SSLContext, or None when TLS is not configured."""
     if not cert and not key:
         if client_ca:
-            sys.exit("REFUSING TO START: CODE_MODE_TLS_CLIENT_CA requires CODE_MODE_TLS_CERT and CODE_MODE_TLS_KEY.")
+            _refuse("REFUSING TO START: CODE_MODE_TLS_CLIENT_CA requires CODE_MODE_TLS_CERT and CODE_MODE_TLS_KEY.")
         return None
     if not cert or not key:
-        sys.exit("REFUSING TO START: CODE_MODE_TLS_CERT and CODE_MODE_TLS_KEY must both be set to enable TLS.")
+        _refuse("REFUSING TO START: CODE_MODE_TLS_CERT and CODE_MODE_TLS_KEY must both be set to enable TLS.")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
@@ -853,7 +940,7 @@ def _build_tls_context(cert, key, client_ca):
             context.load_verify_locations(cafile=client_ca)
             context.verify_mode = ssl.CERT_REQUIRED
     except (OSError, ValueError) as e:
-        sys.exit(f"REFUSING TO START: cannot load TLS certificate material: {e}")
+        _refuse(f"REFUSING TO START: cannot load TLS certificate material: {e}")
     return context
 
 
@@ -945,13 +1032,15 @@ def _blocked_command(command):
     return None
 
 
+def _expand_path(raw):
+    return Path(os.path.expandvars(os.path.expanduser(os.fspath(raw))))
+
+
 def _is_server_self_protected_path(path):
-    candidate = Path(os.path.expandvars(os.path.expanduser(os.fspath(path)))).resolve()
+    candidate = _expand_path(path).resolve()
     if candidate in SERVER_SELF_PROTECTED_FILES:
         return True
-    if TLS_KEY and candidate == Path(
-        os.path.expandvars(os.path.expanduser(TLS_KEY))
-    ).resolve():
+    if TLS_KEY and candidate == _expand_path(TLS_KEY).resolve():
         return True
     return any(
         candidate == directory or directory in candidate.parents
@@ -965,11 +1054,11 @@ def _safe_path(raw):
     Scoped file operations additionally pin every path component and reject
     symlinks and junctions. UNC and mapped network-drive paths are not local.
     """
-    p = Path(os.path.expandvars(os.path.expanduser(raw)))
+    p = _expand_path(raw)
     normalized = Path(os.path.abspath(p))
-    if normalized.anchor.startswith("\\\\"):
-        raise PermissionError(f"network paths are not allowed for file tools: {raw!r}")
-    if normalized.anchor and _GetDriveTypeW(normalized.anchor) == DRIVE_REMOTE:
+    if normalized.anchor.startswith("\\\\") or (
+        normalized.anchor and _GetDriveTypeW(normalized.anchor) == DRIVE_REMOTE
+    ):
         raise PermissionError(f"network paths are not allowed for file tools: {raw!r}")
     if FILE_ROOTS:
         if not any(normalized == root or root in normalized.parents for root in FILE_ROOTS):
@@ -1138,15 +1227,10 @@ def _run_bounded_argv(argv, timeout, input_text=None, env=None):
         stdout_fd = stdout.fileno()
         os.set_blocking(stdout_fd, False)
         if input_text is not None:
-            try:
+            with contextlib.suppress(OSError, ValueError):
                 p.stdin.write(input_text.encode(COMMAND_OUTPUT_ENCODING))
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    p.stdin.close()
-                except (OSError, ValueError):
-                    pass
+            with contextlib.suppress(OSError, ValueError):
+                p.stdin.close()
         state = {"chunks": [], "truncated": False}
 
         def _kill_job():
@@ -1165,7 +1249,7 @@ def _run_bounded_argv(argv, timeout, input_text=None, env=None):
                     except BlockingIOError:
                         if drain_stop.is_set():
                             break
-                        drain_stop.wait(0.05)
+                        drain_stop.wait(DRAIN_POLL_INTERVAL)
                         continue
                     except OSError:
                         break
@@ -1418,11 +1502,16 @@ def _directory_entries(items, follow_symlinks):
     return {"entries": entries, "truncated": truncated}
 
 
-def read_file(path, max_chars=MAX_OUTPUT):
-    """Return up to max_chars characters of a UTF-8 text file."""
+def _tool_path(path, verb):
     p = _safe_path(path)
     if _is_server_self_protected_path(p):
-        raise PermissionError(f"BLOCKED: reading Code Mode Server files or settings is not allowed: {p}")
+        raise PermissionError(f"BLOCKED: {verb} Code Mode Server files or settings is not allowed: {p}")
+    return p
+
+
+def read_file(path, max_chars=MAX_OUTPUT):
+    """Return up to max_chars characters of a UTF-8 text file."""
+    p = _tool_path(path, "reading")
     max_chars = _clamp_int(max_chars, MAX_OUTPUT, 1, MAX_OUTPUT)
     if FILE_ROOTS:
         with _open_scoped_file(p, write=False) as file:
@@ -1440,9 +1529,7 @@ def write_file(path, content):
         raise PermissionError("file writes are disabled by CODE_MODE_READ_ONLY=true")
     if not isinstance(content, str):
         raise TypeError("content must be a string")
-    p = _safe_path(path)
-    if _is_server_self_protected_path(p):
-        raise PermissionError(f"BLOCKED: writing Code Mode Server files or settings is not allowed: {p}")
+    p = _tool_path(path, "writing")
     data = content.encode("utf-8")
     if FILE_ROOTS:
         with _open_scoped_file(p, write=True) as file:
@@ -1461,9 +1548,7 @@ def write_file(path, content):
 def list_directory(path="."):
     """Return {entries: [{name, type, size}], truncated} for a directory, sorted
     by name and capped at 500 entries; type is file, directory or unknown."""
-    p = _safe_path(path)
-    if _is_server_self_protected_path(p):
-        raise PermissionError(f"BLOCKED: listing Code Mode Server files or settings is not allowed: {p}")
+    p = _tool_path(path, "listing")
     if FILE_ROOTS:
         with _pinned_directories(p), os.scandir(p) as items:
             return _directory_entries(items, follow_symlinks=False)
@@ -1717,7 +1802,7 @@ def _sandbox_job():
         | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     )
     limits.BasicLimitInformation.ActiveProcessLimit = 1
-    limits.JobMemoryLimit = CODE_MAX_MEMORY_MB * 1_048_576
+    limits.JobMemoryLimit = CODE_MAX_MEMORY_MB * BYTES_PER_MB
     ui_restrictions = wintypes.DWORD(JOB_OBJECT_UILIMIT_ALL)
     if not (
         _SetInformationJobObject(
@@ -2060,48 +2145,48 @@ def _reject_json_constant(value):
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-def _sse_frame(payload):
-    return f"event: message\ndata: {payload}\n\n"
+def _encode_response(obj, wants_sse):
+    payload = json.dumps(obj)
+    if wants_sse:
+        payload = f"event: message\ndata: {payload}\n\n"
+    return payload.encode("utf-8")
 
 
 def _bounded_overflow_response(reqs, is_batch, wants_sse):
     message = f"JSON-RPC response exceeds {MAX_RESPONSE_BYTES} bytes"
     if is_batch:
         response = [
-            _rpc_error(req.get("id"), -32000, message)
+            _rpc_error(req.get("id"), RPC_SERVER_ERROR, message)
             for req in reqs
             if isinstance(req, dict) and "id" in req
         ]
     else:
         request = reqs[0] if isinstance(reqs[0], dict) else {}
-        response = _rpc_error(request.get("id"), -32000, message)
+        response = _rpc_error(request.get("id"), RPC_SERVER_ERROR, message)
 
-    payload = json.dumps(response)
-    if wants_sse:
-        payload = _sse_frame(payload)
-    if len(payload.encode("utf-8")) > MAX_RESPONSE_BYTES:
-        bounded = _rpc_error(None, -32000, message)
+    if len(_encode_response(response, wants_sse)) > MAX_RESPONSE_BYTES:
+        bounded = _rpc_error(None, RPC_SERVER_ERROR, message)
         response = [bounded] if is_batch else bounded
     return response
 
 
 def handle_rpc(req):
     if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
-        return _rpc_error(None, -32600, "invalid request")
+        return _rpc_error(None, RPC_INVALID_REQUEST, "invalid request")
     rid = req.get("id")
     if "id" in req and (isinstance(rid, bool) or not isinstance(rid, (str, int, float, type(None)))):
-        return _rpc_error(None, -32600, "invalid request")
+        return _rpc_error(None, RPC_INVALID_REQUEST, "invalid request")
     if isinstance(rid, float) and not math.isfinite(rid):
-        return _rpc_error(None, -32600, "invalid request")
+        return _rpc_error(None, RPC_INVALID_REQUEST, "invalid request")
     if "id" not in req:
         return None
     if "params" in req and not isinstance(req["params"], dict):
-        return _rpc_error(rid, -32602, "invalid params: expected an object")
+        return _rpc_error(rid, RPC_INVALID_PARAMS, "invalid params: expected an object")
     method, params = req["method"], req.get("params", {})
     if method == "initialize":
         return _rpc_result(rid, {
             "protocolVersion": PROTOCOL_VERSION,
-            "serverInfo": {"name": "code-mode-server", "version": VERSION},
+            "serverInfo": {"name": SERVICE_NAME, "version": VERSION},
             "capabilities": {"tools": {}},
         })
     if method == "notifications/initialized":
@@ -2113,25 +2198,27 @@ def handle_rpc(req):
     if method == "tools/call":
         name = params.get("name")
         if name != EXECUTE_CODE_TOOL:
-            return _rpc_error(rid, -32602, f"unknown tool: {name}")
+            return _rpc_error(rid, RPC_INVALID_PARAMS, f"unknown tool: {name}")
         args = params.get("arguments")
         code = args.get("code") if isinstance(args, dict) and set(args) == {"code"} else None
         if not isinstance(code, str) or not code.strip():
-            return _rpc_error(rid, -32602, 'invalid params: arguments must be {"code": "<non-empty string>"}')
+            return _rpc_error(rid, RPC_INVALID_PARAMS, 'invalid params: arguments must be {"code": "<non-empty string>"}')
         if len(code.encode("utf-8", errors="surrogatepass")) > MAX_CODE_BYTES:
-            return _rpc_error(rid, -32602, f"invalid params: code exceeds {MAX_CODE_BYTES} bytes")
+            return _rpc_error(rid, RPC_INVALID_PARAMS, f"invalid params: code exceeds {MAX_CODE_BYTES} bytes")
         payload, is_error = execute_code(code)
         return _rpc_result(rid, {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": is_error})
-    return _rpc_error(rid, -32601, f"method not found: {method}")
+    return _rpc_error(rid, RPC_METHOD_NOT_FOUND, f"method not found: {method}")
 
 
 def _shutdown_socket(sock):
     # socket.socket.shutdown also works on an SSLSocket without discarding its
     # TLS state from another thread.
-    try:
+    with contextlib.suppress(OSError):
         socket.socket.shutdown(sock, socket.SHUT_RDWR)
-    except OSError:
-        pass
+
+
+def _log(address, text):
+    sys.stderr.write(f"{datetime.now():%H:%M:%S} {address} {text}\n")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2175,44 +2262,35 @@ class Handler(BaseHTTPRequestHandler):
         # Return JSON errors instead of HTML pages.
         reason = message or self.responses.get(code, ("error",))[0]
         body = json.dumps({"error": reason}).encode("utf-8")
-        try:
-            self.send_response(code, reason)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            if getattr(self, "command", None) != "HEAD":
-                self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError, OSError):
-            pass
+        with contextlib.suppress(OSError):
+            self._send_body(code, body, ("Content-Type", "application/json"), ("Connection", "close"), reason=reason)
+
+    def _send_body(self, code, body, *headers, reason=None):
+        self.send_response(code, reason)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and getattr(self, "command", None) != "HEAD":
+            self.wfile.write(body)
 
     def _sse_headers(self):
-        """Common 200 SSE response headers; the caller adds
-        Content-Length when needed, then calls end_headers()."""
+        """200 SSE stream headers; the caller calls end_headers()."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
 
+    def _send_rpc_body(self, body, wants_sse):
+        if wants_sse:
+            self._send_body(200, body, ("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"))
+        else:
+            self._send_body(200, body, ("Content-Type", "application/json"))
+
     def _respond(self, obj, wants_sse):
         if obj is None:
-            self.send_response(202)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._send_body(202, b"")
             return
-        payload = json.dumps(obj)
-        if wants_sse:
-            body = _sse_frame(payload).encode("utf-8")
-            self._sse_headers()
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            data = payload.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+        self._send_rpc_body(_encode_response(obj, wants_sse), wants_sse)
 
     def _present_api_key(self):
         """Return the caller's key from `Authorization: Bearer <key>` or `X-API-Key`."""
@@ -2231,17 +2309,17 @@ class Handler(BaseHTTPRequestHandler):
         return any(matches)
 
     def _reject_unauthorized(self):
-        self.send_response(401)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("WWW-Authenticate", 'Bearer realm="code-mode-server"')
         body = json.dumps(
             {"error": "unauthorized",
              "message": "a valid API key is required; send it as "
                         "'Authorization: Bearer <key>' or 'X-API-Key: <key>'"}
         ).encode("utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_body(
+            401,
+            body,
+            ("Content-Type", "application/json"),
+            ("WWW-Authenticate", f'Bearer realm="{SERVICE_NAME}"'),
+        )
 
     def _gate(self):
         """Shared endpoint and API-key gate for POST/GET/DELETE."""
@@ -2293,14 +2371,14 @@ class Handler(BaseHTTPRequestHandler):
             reqs = json.loads(body or b"{}", parse_constant=_reject_json_constant)
             is_batch = isinstance(reqs, list)
             if is_batch and not reqs:
-                self._respond(_rpc_error(None, -32600, "invalid request: empty batch"), False)
+                self._respond(_rpc_error(None, RPC_INVALID_REQUEST, "invalid request: empty batch"), False)
                 return
             reqs = reqs if is_batch else [reqs]
             if is_batch and len(reqs) > MAX_BATCH_REQUESTS:
                 self._respond(
                     _rpc_error(
                         None,
-                        -32600,
+                        RPC_INVALID_REQUEST,
                         f"batch request exceeds maximum of {MAX_BATCH_REQUESTS} items",
                     ),
                     False,
@@ -2315,28 +2393,21 @@ class Handler(BaseHTTPRequestHandler):
                 self._respond(None, wants_sse)
             else:
                 response = results[0] if not is_batch else results
-                response_payload = json.dumps(response)
-                if wants_sse:
-                    response_payload = _sse_frame(response_payload)
-                response_bytes = response_payload.encode("utf-8")
+                response_bytes = _encode_response(response, wants_sse)
                 if len(response_bytes) > MAX_RESPONSE_BYTES:
-                    overflow_response = _bounded_overflow_response(reqs, is_batch, wants_sse)
-                    self._respond(overflow_response, wants_sse)
+                    self._respond(_bounded_overflow_response(reqs, is_batch, wants_sse), wants_sse)
                     return
-                self._respond(response, wants_sse)
-        except (json.JSONDecodeError, UnicodeDecodeError, socket.timeout, TimeoutError, ValueError, RecursionError) as e:
-            if isinstance(e, (socket.timeout, TimeoutError)):
-                self.send_error(408, "Request body timeout")
-                return
-            self._respond(_rpc_error(None, -32700, f"parse error: {e}"), False)
+                self._send_rpc_body(response_bytes, wants_sse)
+        except TimeoutError:
+            self.send_error(408, "Request body timeout")
+        except (ValueError, RecursionError) as e:
+            self._respond(_rpc_error(None, RPC_PARSE_ERROR, f"parse error: {e}"), False)
 
     def do_DELETE(self):
         # MCP streamable-HTTP: client sends DELETE to terminate the session -> 200.
         if not self._gate():
             return
-        self.send_response(200)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self._send_body(200, b"")
 
     def do_GET(self):
         if not self._gate():
@@ -2355,7 +2426,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"{datetime.now():%H:%M:%S} {self.address_string()} {fmt % args}\n")
+        _log(self.address_string(), fmt % args)
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -2363,32 +2434,25 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                  ssl_context=None):
         self._request_slots = threading.BoundedSemaphore(max_connections)
         self.ssl_context = ssl_context
-        try:
+        with contextlib.suppress(ValueError):
             if ipaddress.ip_address(server_address[0]).version == 6:
                 self.address_family = socket.AF_INET6
-        except ValueError:
-            pass
         super().__init__(server_address, request_handler_class)
 
     def process_request(self, request, client_address):
         if not _source_is_allowed(client_address[0], ALLOWED_SOURCES):
-            sys.stderr.write(
-                f"{datetime.now():%H:%M:%S} {client_address[0]} "
-                "connection rejected by CODE_MODE_ALLOWED_SOURCES\n"
-            )
+            _log(client_address[0], "connection rejected by CODE_MODE_ALLOWED_SOURCES")
             self.shutdown_request(request)
             return
         if not self._request_slots.acquire(blocking=False):
             # A plaintext 503 is meaningless to a TLS client; just close.
             if self.ssl_context is None:
-                try:
+                with contextlib.suppress(OSError):
                     request.sendall(
                         b"HTTP/1.1 503 Service Unavailable\r\n"
                         b"Connection: close\r\n"
                         b"Content-Length: 0\r\n\r\n"
                     )
-                except OSError:
-                    pass
             self.shutdown_request(request)
             return
         try:
@@ -2414,7 +2478,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
                 request, server_side=True, do_handshake_on_connect=False
             )
         except (OSError, ValueError) as e:
-            sys.stderr.write(f"{datetime.now():%H:%M:%S} {client_address[0]} TLS setup failed: {e}\n")
+            _log(client_address[0], f"TLS setup failed: {e}")
             self.shutdown_request(request)
             return None
         timer = threading.Timer(HTTP_SOCKET_TIMEOUT, _shutdown_socket, (tls,))
@@ -2425,7 +2489,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             tls.do_handshake()
             return tls
         except (OSError, ValueError) as e:
-            sys.stderr.write(f"{datetime.now():%H:%M:%S} {client_address[0]} TLS handshake failed: {e}\n")
+            _log(client_address[0], f"TLS handshake failed: {e}")
             self.shutdown_request(tls)
             return None
         finally:
@@ -2435,7 +2499,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 def _create_server():
     """Validate the startup configuration and return a bound server."""
     if not API_KEY:
-        sys.exit(
+        _refuse(
             "REFUSING TO START: no CODE_MODE_API_KEY set.\n"
             f"  - set CODE_MODE_API_KEY to a non-empty secret in {PARAMETERS_FILE} before starting the service."
         )
@@ -2455,7 +2519,7 @@ def _create_server():
     if not _is_loopback(HOST):
         _warn_non_loopback(f"CODE_MODE_HOST={HOST} is NOT loopback")
         if REQUIRE_LOOPBACK:
-            sys.exit("REFUSING TO START: CODE_MODE_HOST is non-loopback and CODE_MODE_REQUIRE_LOOPBACK=true.")
+            _refuse("REFUSING TO START: CODE_MODE_HOST is non-loopback and CODE_MODE_REQUIRE_LOOPBACK=true.")
     try:
         srv = BoundedThreadingHTTPServer((HOST, PORT), Handler, ssl_context=tls_context)
     except OSError as e:
@@ -2464,7 +2528,7 @@ def _create_server():
         _warn_non_loopback(f"CODE_MODE_HOST={HOST} bound to non-loopback address {srv.server_address[0]}")
         if REQUIRE_LOOPBACK:
             srv.server_close()
-            sys.exit("REFUSING TO START: bound address is non-loopback and CODE_MODE_REQUIRE_LOOPBACK=true.")
+            _refuse("REFUSING TO START: bound address is non-loopback and CODE_MODE_REQUIRE_LOOPBACK=true.")
     display_host = f"[{HOST}]" if srv.address_family == socket.AF_INET6 else HOST
     scheme = "https" if tls_context is not None else "http"
     transport = (
@@ -2478,68 +2542,6 @@ def _create_server():
         flush=True,
     )
     return srv
-
-
-def _run_service():
-    """Run under the Windows Service Control Manager until stopped."""
-    status = _SERVICE_STATUS(dwServiceType=SERVICE_WIN32_OWN_PROCESS)
-    state = {"handle": None, "server": None}
-
-    def report(current_state, accepted=0, wait_hint=0, failed=False):
-        status.dwCurrentState = current_state
-        status.dwControlsAccepted = accepted
-        status.dwWaitHint = wait_hint
-        status.dwWin32ExitCode = ERROR_SERVICE_SPECIFIC_ERROR if failed else 0
-        status.dwServiceSpecificExitCode = 1 if failed else 0
-        status.dwCheckPoint = 0 if current_state in (SERVICE_RUNNING, SERVICE_STOPPED) else status.dwCheckPoint + 1
-        _SetServiceStatus(state["handle"], ctypes.byref(status))
-
-    def handler(control, event_type, event_data, context):
-        if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
-            report(SERVICE_STOP_PENDING, wait_hint=SERVICE_STOP_WAIT_MS)
-            threading.Thread(target=state["server"].shutdown, daemon=True).start()
-            return 0
-        if control == SERVICE_CONTROL_INTERROGATE:
-            return 0
-        return ERROR_CALL_NOT_IMPLEMENTED
-
-    def service_main(argc, argv):
-        global ALLOWED_SOURCES
-        state["handle"] = _RegisterServiceCtrlHandlerExW(SERVICE_NAME, handler_callback, None)
-        if not state["handle"]:
-            print(f"cannot register the service control handler: {_win_error()}", file=sys.stderr)
-            return
-        report(SERVICE_START_PENDING, wait_hint=SERVICE_START_WAIT_MS)
-        failed = False
-        try:
-            ALLOWED_SOURCES = _ip_addresses_env(
-                "CODE_MODE_ALLOWED_SOURCES", timeout=SERVICE_DNS_TIMEOUT_SECONDS
-            )
-            state["server"] = _create_server()
-            report(SERVICE_RUNNING, accepted=SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
-            state["server"].serve_forever()
-            print("service stopped", file=sys.stderr)
-        except SystemExit as e:
-            print(e.code, file=sys.stderr)
-            failed = True
-        except BaseException:
-            import traceback
-            traceback.print_exc()
-            failed = True
-        finally:
-            if state["server"] is not None:
-                state["server"].server_close()
-            report(SERVICE_STOPPED, failed=failed)
-
-    handler_callback = _SERVICE_HANDLER_FUNCTION(handler)
-    main_callback = _SERVICE_MAIN_FUNCTION(service_main)
-    table = (_SERVICE_TABLE_ENTRYW * 2)(_SERVICE_TABLE_ENTRYW(SERVICE_NAME, main_callback))
-    if not _StartServiceCtrlDispatcherW(table):
-        error = ctypes.get_last_error()
-        if error == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT:
-            sys.exit(f"REFUSING TO START: {SERVICE_ARGUMENT} is only valid when started by the "
-                     "Windows Service Control Manager; use install-service.ps1.")
-        sys.exit(f"cannot start the service dispatcher: {_win_error(code=error)}")
 
 
 if __name__ == "__main__":

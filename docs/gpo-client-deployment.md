@@ -248,8 +248,9 @@ rejected. Do not print or log the API key while testing.
 After the pilot passes on each supported Windows architecture, expand the GPO
 security filter gradually. For updates, publish a newly signed installer and
 allow its payload hash/version check to apply the update. For removal, use the
-validated uninstall path; unlinking the GPO alone does not remove an installed
-Windows service.
+[signed uninstaller](../README.md#uninstall), which deletes configuration,
+keys and logs. Unlinking the GPO alone does not remove an installed Windows
+service.
 
 ## Central host setup
 

@@ -39,14 +39,13 @@ Use an approved build shell whose execution policy allows validation of the
 locally generated unsigned script. The build does not change execution policy
 or certificate trust.
 
-The build refreshes the embedded server and runtime archives from the
-workspace, runs `-ValidatePayload` on the standalone copy, then signs with
-SHA-256 and verifies the signature and signer. It writes
-`dist\install-service.ps1` only after all checks pass; a failed build leaves
-the previous artifact unchanged. The tracked `install-service.ps1` stays
-unsigned. Ship only the signed file from `dist` and rebuild after any changes;
-editing the signed file invalidates its signature. Target machines must trust
-the signer as required by their deployment policy.
+The build refreshes the embedded server and runtime archives, runs
+`-ValidatePayload` on the standalone installer, and syntax-checks the uninstaller
+without running it. It signs both with SHA-256 and verifies both signatures
+before publishing `dist\install-service.ps1` and
+`dist\_deinstallation_old_mcp_service.ps1`. The tracked inputs stay unsigned.
+Ship only the signed files from `dist` and rebuild after any changes; editing a
+signed file invalidates its signature. Target machines must trust the signer.
 
 The build takes the release label from the `Version 1.0.20261222 MO CP` line
 in `code_mode_server.py`. To print `V1.0.20261222 MO CP` without installing
@@ -103,8 +102,7 @@ Preparing the sandbox removes a Common Controls manifest that AppContainer
 processes cannot load from the copied runtime DLLs, so those copies are no
 longer Authenticode-signed; application-control policies (WDAC, AppLocker,
 Smart App Control) must allow `%ProgramFiles%\code-mode-server\sandbox-python`.
-Uninstall with `.\install-service.ps1 -Uninstall`; configuration, keys and logs
-are retained.
+To remove the service, use the [signed uninstaller](#uninstall).
 
 ## Configure and connect
 
@@ -239,7 +237,19 @@ From an elevated PowerShell prompt in the installer directory:
 
 # Read the service log.
 Get-Content "$env:ProgramData\code-mode-server\logs\code-mode-server.log" -Tail 50
-
-# Remove the service and installed program; configuration, keys and logs remain.
-.\install-service.ps1 -Uninstall
 ```
+
+## Uninstall
+
+The signed `_deinstallation_old_mcp_service.ps1` is the only uninstaller. It
+removes Code Mode Server and older MCP System installations, including their
+configuration, keys, logs and sandbox profiles. Back up any data you need.
+From the repository root in an elevated PowerShell, preview the cleanup first:
+
+```powershell
+.\dist\_deinstallation_old_mcp_service.ps1 -WhatIf
+```
+
+If the preview matches what you intend to remove, run the signed script again
+without `-WhatIf`. Use the signed copy from `dist`, not the unsigned source
+in the repository root.

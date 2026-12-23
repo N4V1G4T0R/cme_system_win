@@ -1,6 +1,6 @@
 ---
 name: build-offline-installer
-description: 'Build and validate the offline Windows installer for Code Mode Server from current sources and bundled runtimes. Always sign and verify the deployment copy.'
+description: 'Build and validate the offline Windows installer and standalone uninstaller for Code Mode Server. Always sign and verify both deployment copies.'
 argument-hint: 'Optional approved signer thumbprint (default: OEKO Code Signing)'
 user-invocable: true
 disable-model-invocation: true
@@ -8,9 +8,10 @@ disable-model-invocation: true
 
 # Build Offline Code Mode Server Installer
 
-Every invocation must produce a freshly signed and verified
-`dist\install-service.ps1` or report a failed build. Never deliver the unsigned
-root template or present a previous build as the result.
+Every invocation must produce freshly signed and verified
+`dist\install-service.ps1` and `dist\_deinstallation_old_mcp_service.ps1`, or
+report a failed build. Never deliver the unsigned inputs or present a previous
+build as the result.
 
 ## Required boundaries
 
@@ -64,8 +65,8 @@ root template or present a previous build as the result.
    call to succeed. Preserve an existing API key and
    TLS configuration and the operator's `CODE_MODE_READ_ONLY` setting. Restrict
    configuration, logs and private TLS keys to SYSTEM and Administrators.
-   Uninstall must retain the configuration and logs
-   unless the user explicitly requests otherwise.
+   The signed standalone uninstaller is the only removal path. It deletes both
+   current and legacy installations, including configuration, keys and logs.
 5. Run the existing focused server tests and `git diff --check`. Add or update
    tests for the `CODE_MODE_READ_ONLY` gate, the sandbox, and any installer behavior changed.
    Never perform a live service install as part of skill validation.
@@ -81,19 +82,22 @@ root template or present a previous build as the result.
    $ErrorActionPreference = 'Stop'
    $thumbprint = (Get-PfxCertificate -FilePath '.\_cert\OEKO-CodeSigning.cer').Thumbprint
    .\build-installer.ps1 -CertificateThumbprint $thumbprint
-   $signature = Get-AuthenticodeSignature -LiteralPath '.\dist\install-service.ps1'
-   if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-       $signature.SignerCertificate.Thumbprint -ne $thumbprint) {
-       throw "Invalid installer signature: $($signature.Status); expected $thumbprint, got $($signature.SignerCertificate.Thumbprint)."
+   foreach ($path in '.\dist\install-service.ps1', '.\dist\_deinstallation_old_mcp_service.ps1') {
+       $signature = Get-AuthenticodeSignature -LiteralPath $path
+       if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+           $signature.SignerCertificate.Thumbprint -ne $thumbprint) {
+           throw "Invalid signature for ${path}: $($signature.Status); expected $thumbprint, got $($signature.SignerCertificate.Thumbprint)."
+       }
    }
    ```
 
    The builder runs `-ValidatePayload` in isolation, checks both runtime archives,
    syntax-checks the server and runs the native AppContainer self-test before
-   signing with SHA-256. It verifies the staged file before publishing. The final
-   check above verifies the actual deployment copy. Stop on any error, including
+   signing with SHA-256. It syntax-checks the uninstaller without running it and
+   verifies both staged scripts before publishing. The final check above verifies
+   the actual deployment copies. Stop on any error, including
    a missing signer or key. Never substitute an unapproved signer, change trust
    or execution policy, or edit a signed file. Rebuild and re-sign after any change.
-7. Report the signed file, its size, verified signer thumbprint, signature status,
+7. Report the signed files, their sizes, verified signer thumbprint, signature status,
    validation performed and any architecture or environment limitation. Do not
    claim a test passed unless its command completed successfully.

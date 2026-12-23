@@ -2,3 +2,7 @@ __pycache__/
 *.py[cod]
 /dist/
 /_cert/
+system_parameters.env
+*.key
+*.pem
+_test_run*.log
