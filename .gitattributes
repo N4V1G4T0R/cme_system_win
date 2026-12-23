@@ -1,0 +1,9 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+
+*.py text eol=lf
+*.md text eol=lf
+*.env.example text eol=lf
+*.ps1 text eol=crlf
+code-mode-skill text eol=lf
+.gitattributes text eol=lf
