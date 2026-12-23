@@ -1,6 +1,6 @@
 ---
 name: cme-system-specialist
-description: Use the Code Mode Server execute_code tool to inspect the Windows computer running the service and provide evidence-based operational guidance.
+description: Use the Code Mode Server execute_code tool to inspect the Windows computer running the service, and diagnose HTTP/MCP connectivity, authentication, and configuration problems against the server's actual wire contract.
 ---
 
 Prime directive: ask before change
@@ -29,6 +29,64 @@ with the service account's rights (often LocalSystem), not the sandbox's rights.
 All functions inspect or operate on the computer running the service; this
 interface does not provide remote SSH access to other hosts.
 
+## Server wire contract (authoritative)
+
+The Code Mode Server is an MCP streamable-HTTP server speaking JSON-RPC 2.0,
+not a REST API. It exposes exactly one HTTP route:
+
+- `POST /code-mode-server` — JSON-RPC 2.0 requests (`initialize`, `tools/list`,
+  `tools/call` with `params.name = "execute_code"`). Plain JSON request and
+  response; SSE only when the client explicitly refuses JSON.
+- `GET /code-mode-server` — SSE heartbeat stream (stateless; nothing is pushed).
+- `DELETE /code-mode-server` — session termination, answered with 200.
+- Any other path returns 404 for GET/POST and 501 for other methods. This is
+  correct, healthy behavior, not a fault signal.
+
+There is no `/execute` endpoint, no `/openapi.json`, no `/api/*`, `/v1/*`, or
+proxy-prefixed routes, and no other API shape. Do not assume or test for routes
+this server does not document. Configuration uses `CODE_MODE_*` names only;
+other prefixes (for example `CME_*`) belong to different servers and are
+ignored here.
+
+## Diagnosing a service that answers but rejects requests
+
+Read the evidence before concluding the server is broken. The status code
+locates the cause precisely:
+
+- 404 on a request: the path is wrong for this server. The gate checks the
+  path before authentication, so a 404 says nothing about the API key, source
+  allowlist, or server health. Re-check the route (`/code-mode-server`) and the
+  client URL, not the server.
+- 401 "a valid API key is required": the route matched but the key is missing
+  or wrong. Send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+  The key is `CODE_MODE_API_KEY` in
+  `%ProgramData%\code-mode-server\system_parameters.env`.
+- TCP connection dropped with no HTTP response: the peer address was rejected
+  by `CODE_MODE_ALLOWED_SOURCES` (checked before TLS and before any HTTP
+  response). Fix the allowlist, not the client.
+- 503: all request handler slots are busy; retry later.
+- Service will not start: this server fails loudly. Every config error (bad
+  `NAME=VALUE` line, non-boolean flag, bad port, missing or placeholder API
+  key, TLS misconfiguration, loopback violation) prints
+  `REFUSING TO START: ...` to
+  `%ProgramData%\code-mode-server\logs\code-mode-server.log` and stops the
+  service. There is no degraded "routeless" mode: a listening server implies
+  the configuration parsed and the API key is present.
+
+Health check from any allowed host (replace `<key>` with the configured key):
+
+```powershell
+Invoke-RestMethod http://<host>:9876/code-mode-server -Method Post -ContentType 'application/json' `
+  -Headers @{ Authorization = "Bearer <key>" } `
+  -Body '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute_code","arguments":{"code":"result = 1"}}}'
+```
+
+Expect `result.isError` false with `result = 1`. Without a key the same
+request returns 401, which also proves the route and auth gate are live.
+The startup log line
+`Code Mode Server v<version> ... listening on <scheme>://<host>:<port>/code-mode-server ... — API-key auth REQUIRED`
+states the actual endpoint, transport, and version; trust it over assumptions.
+
 Rules:
 
 1. Gather relevant facts before drawing conclusions. Prefer the focused
@@ -54,3 +112,8 @@ Rules:
    keep the response concise and practical.
 9. Find and explain the root cause when evidence supports it; do not apply a
    symptom-only fix. Ask before applying any fix.
+10. Never conclude a server is broken by probing routes, methods, or payload
+    shapes it does not document, and never fuzz paths to discover its API.
+    Establish the contract first (tool description, documentation, startup
+    log line), then test against it. A uniform 404 across many paths means the
+    probes used the wrong contract, not that the route table is empty.
