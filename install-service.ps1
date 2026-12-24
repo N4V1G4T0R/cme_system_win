@@ -49,7 +49,7 @@ function Resolve-SourceEntries {
 
 $ErrorActionPreference = 'Stop'
 
-$InstallerVersion = 'V1.0.20261222 MO CP'
+$InstallerVersion = 'V1.0.20261224 MO CP'
 if ($Version) {
     if ($ValidatePayload) { throw '-Version cannot be combined with -ValidatePayload.' }
     Write-Output $InstallerVersion
@@ -120,7 +120,7 @@ $ParametersFile = Join-Path $ConfigDir 'system_parameters.env'
 $LogDir = Join-Path $ConfigDir 'logs'
 $LogFile = Join-Path $LogDir 'code-mode-server.log'
 
-$ServerSha256 = '5037aad919e6930aea7b0eb51f8784025718e6845e85f4a00c59ab81a8bed567'
+$ServerSha256 = 'b6e29909e3a64fe12c917b9fd11d7e928144498b2bef51873c93e93a64ddbcf1'
 $RuntimeHashes = @{
     AMD64 = '90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159'
     ARM64 = 'bbe116bb1248820359cbf25127ac5c7794ea161869d83686cfbc9a45203ff836'
@@ -207,7 +207,7 @@ $ExpectedRuntimeEntries = @{
 }
 $ServerPayloadBase64 = @'
 IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMw0KciIiIkNvZGUgTW9kZSBTZXJ2ZXI6IHNhbmRib3hlZCBjb2RlIGV4ZWN1dGlvbiBmb3IgV2luZG93cyBzeXN0ZW0g
-YWNjZXNzLg0KV2luZG93cyBhbmQgc3RhbmRhcmQgbGlicmFyeSBvbmx5Lg0KDQpWZXJzaW9uIDEuMC4yMDI2MTIyMiBNTyBDUA0KDQpUcmFuc3BvcnQ6IE1D
+YWNjZXNzLg0KV2luZG93cyBhbmQgc3RhbmRhcmQgbGlicmFyeSBvbmx5Lg0KDQpWZXJzaW9uIDEuMC4yMDI2MTIyNCBNTyBDUA0KDQpUcmFuc3BvcnQ6IE1D
 UCBzdHJlYW1hYmxlLUhUVFAgKEpTT04tUlBDIDIuMCkgYXQgL2NvZGUtbW9kZS1zZXJ2ZXIsIHNvIGFueSBNQ1ANCmNsaWVudCBjYW4gY29ubmVjdC4gSW1w
 bGVtZW50cyBQT1NUIChKU09OLVJQQywgcGxhaW4gSlNPTiBwcmVmZXJyZWQpLCBHRVQgKFNTRQ0Kc3RyZWFtIHdpdGggaGVhcnRiZWF0cyDigJQgc3RhdGVs
 ZXNzLCBub3RoaW5nIHRvIHB1c2gpLCBERUxFVEUgKHNlc3Npb24NCnRlcm1pbmF0aW9uIC0+IDIwMCkuIFN5c3RlbSBpbmZvIGlzIHJlYWQgZnJvbSBXaW4z

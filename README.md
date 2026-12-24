@@ -47,8 +47,8 @@ before publishing `dist\install-service.ps1` and
 Ship only the signed files from `dist` and rebuild after any changes; editing a
 signed file invalidates its signature. Target machines must trust the signer.
 
-The build takes the release label from the `Version 1.0.20261222 MO CP` line
-in `code_mode_server.py`. To print `V1.0.20261222 MO CP` without installing
+The build takes the release label from the `Version 1.0.20261224 MO CP` line
+in `code_mode_server.py`. To print `V1.0.20261224 MO CP` without installing
 or changing the service, run:
 
 ```powershell

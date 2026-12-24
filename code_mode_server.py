@@ -2,7 +2,7 @@
 r"""Code Mode Server: sandboxed code execution for Windows system access.
 Windows and standard library only.
 
-Version 1.0.20261222 MO CP
+Version 1.0.20261224 MO CP
 
 Transport: MCP streamable-HTTP (JSON-RPC 2.0) at /code-mode-server, so any MCP
 client can connect. Implements POST (JSON-RPC, plain JSON preferred), GET (SSE
